@@ -58,8 +58,15 @@ class VideoViewerTest {
         clearHooks()
     }
 
+    // Scenarios whose activity the lock already destroyed. Closing one runs
+    // EmptyActivity, whose stop starts the 700 ms background timer; closed
+    // after the test instead so no launch races that timer.
+    private val closeAtEnd = ArrayList<ActivityScenario<*>>()
+
     @After
     fun tearDown() {
+        for (s in closeAtEnd) try { s.close() } catch (e: Exception) {}
+        closeAtEnd.clear()
         clearHooks()
         if (lock.state == LockState.UNLOCKED) lock.lock("test")
         lock.erase()
@@ -173,7 +180,8 @@ class VideoViewerTest {
         // Gallery: one video tile, no segment tile, a bounded thumbnail,
         // all gone on lock.
         var gal: GalleryActivity? = null
-        ActivityScenario.launch(GalleryActivity::class.java).use { s ->
+        run {
+            val s = ActivityScenario.launch(GalleryActivity::class.java)
             s.onActivity { a ->
                 gal = a
                 assertTrue(a.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
@@ -197,8 +205,9 @@ class VideoViewerTest {
             lock.lock("test")
             waitDestroyed(s)
             assertEquals(0, gal!!.cache.size)
+            closeAtEnd.add(s)
         }
-        assertTrue(lock.unlock(pin) is LockController.Result.Ok)
+        ensureUnlocked()
 
         // A lock during the slowed thumbnail decrypt cancels it.
         NativeBridge.nativeSetViewerHooks(false, 1500)
@@ -217,9 +226,11 @@ class VideoViewerTest {
             log("lock during the thumbnail decrypt took $lockMs ms; $detail")
             assertTrue(detail, detail.contains("CANCELLED"))
             assertTrue("lock took $lockMs ms", lockMs < 6000)
-            s.close()
+            closeAtEnd.add(s)
         }
-        assertTrue(lock.unlock(pin) is LockController.Result.Ok)
+        // The gallery is gone; the viewer is launched once the background
+        // timer of its stop has passed (checkpoint change 16).
+        ensureUnlocked()
 
         // Viewer: FLAG_SECURE, secure surface, playback through every
         // segment, then four scripted seeks.

@@ -44,6 +44,14 @@ open class SupabaseHttpAccountService(private val baseUrl: String, private val a
     // One HTTPS request. Throws Offline for any transport failure and maps
     // error statuses to AccountException kinds; a 2xx comes back as is.
     protected fun request(method: String, path: String, bearer: String?, body: String?, prefer: String? = null): Response {
+        val r = exchange(method, path, bearer, body, prefer)
+        if (r.status in 200..299) return r
+        throw mapError(r.status, r.body)
+    }
+
+    // The same request with every status handed back; the functions answer
+    // 404, 410 and 429 as outcomes, not errors.
+    protected fun exchange(method: String, path: String, bearer: String?, body: String?, prefer: String? = null): Response {
         configured()
         val conn = try {
             URL(baseUrl + path).openConnection() as HttpURLConnection
@@ -69,8 +77,7 @@ open class SupabaseHttpAccountService(private val baseUrl: String, private val a
             val status = conn.responseCode
             val stream = if (status >= 400) conn.errorStream else conn.inputStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            if (status in 200..299) return Response(status, text)
-            throw mapError(status, text)
+            return Response(status, text)
         } catch (e: IOException) {
             throw AccountException(AccountException.Kind.Offline, null, "network: ${e.javaClass.simpleName}")
         } finally {
@@ -206,5 +213,64 @@ open class SupabaseHttpAccountService(private val baseUrl: String, private val a
         if (rows.length() == 0) return null
         if (rows.length() > 1) throw AccountException(AccountException.Kind.Protocol, null, "${rows.length()} rows for one handle")
         return peerOf(rows.getJSONObject(0))
+    }
+
+    // Stage 5B (docs/PHASE5B_DESIGN.md Sections 7 and 8).
+
+    override fun profileById(session: Session, userId: String): PeerProfile? {
+        val body = JSONObject().put("user_id", userId)
+        val rows = request("POST", "/rest/v1/rpc/profile_by_id", session.accessToken, body.toString()).jsonArray()
+        if (rows.length() == 0) return null
+        if (rows.length() > 1) throw AccountException(AccountException.Kind.Protocol, null, "${rows.length()} rows for one id")
+        return peerOf(rows.getJSONObject(0))
+    }
+
+    override fun registerDevice(session: Session, token: String) {
+        request("POST", "/rest/v1/rpc/register_device", session.accessToken, JSONObject().put("token", token).toString())
+    }
+
+    // No representation asked for: the token column has no client grant.
+    override fun removeDevice(session: Session) {
+        request("DELETE", "/rest/v1/devices?user_id=eq.${session.userId}", session.accessToken, null, "count=exact")
+    }
+
+    override fun turnCredentials(session: Session): List<IceServerSpec> {
+        val o = request("POST", "/functions/v1/turn-credentials", session.accessToken, "{}").json()
+        val arr = o.optJSONArray("iceServers") ?: throw AccountException(AccountException.Kind.Protocol, null, "iceServers missing")
+        val out = ArrayList<IceServerSpec>()
+        for (i in 0 until arr.length()) {
+            val s = arr.getJSONObject(i)
+            val urlsJson = s.optJSONArray("urls") ?: continue
+            val urls = ArrayList<String>()
+            for (j in 0 until urlsJson.length()) urls.add(urlsJson.getString(j))
+            if (urls.isEmpty()) continue
+            out.add(IceServerSpec(urls, textOrNull(s, "username"), textOrNull(s, "credential")))
+        }
+        return out
+    }
+
+    override fun wake(session: Session, target: String, sid: String): WakeResult {
+        val body = JSONObject().put("target", target).put("sid", sid)
+        val r = exchange("POST", "/functions/v1/wake", session.accessToken, body.toString())
+        val outcome = when (r.status) {
+            200 -> WakeOutcome.Sent
+            404 -> WakeOutcome.NoDevice
+            410 -> WakeOutcome.StaleDevice
+            429 -> WakeOutcome.RateLimited
+            503 -> WakeOutcome.NotConfigured
+            401 -> throw mapError(r.status, r.body)
+            else -> WakeOutcome.Failed
+        }
+        var detail = 0
+        var reason = ""
+        if (r.status == 502) {
+            try {
+                val o = JSONObject(r.body)
+                detail = o.optInt("status", 0)
+                reason = o.optString("detail", "").take(160)
+            } catch (e: JSONException) {
+            }
+        }
+        return WakeResult(outcome, r.status, detail, reason)
     }
 }

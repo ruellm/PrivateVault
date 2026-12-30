@@ -31,13 +31,19 @@ android {
         applicationId = "com.privatevault.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.9.0"
+        versionCode = 10
+        versionName = "0.10.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "SUPABASE_URL", secret("SUPABASE_URL"))
         buildConfigField("String", "SUPABASE_ANON_KEY", secret("SUPABASE_ANON_KEY"))
         buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", secret("GOOGLE_WEB_CLIENT_ID"))
+        // Firebase Cloud Messaging without the Google services plugin (Stage
+        // 5B, D-066): the four values of the Firebase Android app.
+        buildConfigField("String", "FIREBASE_PROJECT_ID", secret("FIREBASE_PROJECT_ID"))
+        buildConfigField("String", "FIREBASE_APP_ID", secret("FIREBASE_APP_ID"))
+        buildConfigField("String", "FIREBASE_API_KEY", secret("FIREBASE_API_KEY"))
+        buildConfigField("String", "FIREBASE_SENDER_ID", secret("FIREBASE_SENDER_ID"))
         // The two email test users for the instrumented tests against the
         // project (D-058) travel as instrumentation arguments, base64 so the
         // shell passes any character; they are never in an APK.
@@ -159,6 +165,13 @@ dependencies {
     implementation("androidx.credentials:credentials:1.6.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.2.1")
+
+    // Phase 5B (docs/PHASE5B_DESIGN.md): the WebRTC data channel, the WebSocket
+    // client for Realtime signaling, and Firebase Cloud Messaging for the wake
+    // message. No other Firebase product.
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+    implementation("com.squareup.okhttp3:okhttp:5.4.0")
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
 
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:core:1.6.1")

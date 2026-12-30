@@ -1909,4 +1909,47 @@ Java_com_privatevault_app_NativeBridge_nativeIdentityFree(JNIEnv*, jclass, jlong
     }
 }
 
+// Phase 5B serving key (docs/PHASE5B_DESIGN.md Section 11). A fresh key pair
+// into Java buffers: the secret key of a serving key is stored outside the
+// vault by the debug build, so it has to cross. Never used for the identity key.
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityKeypair(JNIEnv* env, jclass, jbyteArray public_out,
+                                                             jbyteArray secret_out) {
+    if (!public_out || env->GetArrayLength(public_out) != PV_IDENTITY_PUBLIC_BYTES || !secret_out ||
+        env->GetArrayLength(secret_out) != PV_IDENTITY_SECRET_BYTES) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    uint8_t pk[PV_IDENTITY_PUBLIC_BYTES];
+    uint8_t sk[PV_IDENTITY_SECRET_BYTES];
+    int rc = pv_identity_keypair(pk, sk);
+    if (rc == PV_OK) {
+        put_bytes(env, public_out, pk, sizeof(pk));
+        put_bytes(env, secret_out, sk, sizeof(sk));
+    }
+    sodium_memzero(sk, sizeof(sk));
+    return rc;
+}
+
+// Copies a 64-byte secret key into guarded memory and returns a handle for
+// nativeIdentitySign, given back to nativeIdentityFree.
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityAdopt(JNIEnv* env, jclass, jbyteArray secret,
+                                                           jlongArray key_out) {
+    std::vector<uint8_t> sk;
+    if (!copy_bytes(env, secret, PV_IDENTITY_SECRET_BYTES, sk) || !key_out || env->GetArrayLength(key_out) < 1) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    void* mem = nullptr;
+    int rc = pv_secure_alloc(PV_IDENTITY_SECRET_BYTES, &mem);
+    if (rc != PV_OK) {
+        sodium_memzero(sk.data(), sk.size());
+        return rc;
+    }
+    memcpy(mem, sk.data(), PV_IDENTITY_SECRET_BYTES);
+    sodium_memzero(sk.data(), sk.size());
+    jlong h = static_cast<jlong>(reinterpret_cast<intptr_t>(mem));
+    env->SetLongArrayRegion(key_out, 0, 1, &h);
+    return PV_OK;
+}
+
 }

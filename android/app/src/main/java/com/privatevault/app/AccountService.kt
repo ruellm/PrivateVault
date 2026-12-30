@@ -34,6 +34,15 @@ class AccountException(val kind: Kind, val code: String?, message: String) : Exc
     enum class Kind { NotConfigured, Offline, Unauthorized, Conflict, Rejected, Unavailable, Protocol }
 }
 
+// One ICE server entry as the turn-credentials function returns it (Stage 5B,
+// docs/PHASE5B_DESIGN.md Section 7). The credential is a one-hour value.
+class IceServerSpec(val urls: List<String>, val username: String?, val credential: String?)
+
+// The wake function's answer (Section 8.2).
+enum class WakeOutcome { Sent, NoDevice, StaleDevice, RateLimited, NotConfigured, Failed }
+// detail: the upstream FCM status when the function answered 502 with one.
+class WakeResult(val outcome: WakeOutcome, val status: Int, val detail: Int = 0, val reason: String = "")
+
 interface AccountService {
     fun signInWithGoogleIdToken(idToken: String, rawNonce: String): Session
     fun refresh(session: Session): Session
@@ -43,6 +52,12 @@ interface AccountService {
     fun updateProfile(session: Session, displayName: String?, publicKey: ByteArray?): Profile
     fun handleAvailable(session: Session, handle: String): Boolean
     fun findProfile(session: Session, handle: String): PeerProfile?
+    // Stage 5B (docs/PHASE5B_DESIGN.md Sections 7 and 8).
+    fun profileById(session: Session, userId: String): PeerProfile?
+    fun registerDevice(session: Session, token: String)
+    fun removeDevice(session: Session)
+    fun turnCredentials(session: Session): List<IceServerSpec>
+    fun wake(session: Session, target: String, sid: String): WakeResult
 }
 
 // Handle rules of the schema, checked here before a request and enforced by

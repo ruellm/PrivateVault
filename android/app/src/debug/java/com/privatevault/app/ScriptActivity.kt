@@ -51,6 +51,9 @@ class ScriptActivity : Activity() {
                         lock.idleTimeoutMs = n.substringAfter('=').toLong()
                         Log.i(TAG, "script: idle timeout ${lock.idleTimeoutMs} ms")
                     }
+                    // Stage 5B: the owner's record of past wakes needs no vault.
+                    n == "serve_status" -> for (l in ServeStatus.lines(PvApp.of(this))) Log.i(TAG, l)
+                    n == "serve_log_clear" -> { ServeLog.clear(this); Log.i(TAG, "serve log: cleared") }
                     // Measurements that need no vault may run before the unlock.
                     n == "kdf_bench" -> Diagnostics.kdfBench { Log.i(TAG, it) }
                     n == "hmac_probe" -> Diagnostics.hmacProbe(this) { Log.i(TAG, it) }
@@ -72,6 +75,17 @@ class ScriptActivity : Activity() {
                         }
                         Log.i(TAG, "script: change_pin ${r.describe()}; lock state ${lock.state}, attempts ${lock.attempts.failures}")
                         if (r !is LockController.Result.Ok) {
+                            Log.i(TAG, "[scripted] all actions finished")
+                            runOnUiThread { finish() }
+                            return@execute
+                        }
+                    }
+                    // unlocked: the user opened the vault on the screen; the rest goes
+                    // to MainActivity without a PIN. Stage 5B owner-side steps.
+                    n == "unlocked" -> {
+                        entered = lock.state == LockState.UNLOCKED
+                        Log.i(TAG, "script: unlocked; lock state ${lock.state}")
+                        if (!entered) {
                             Log.i(TAG, "[scripted] all actions finished")
                             runOnUiThread { finish() }
                             return@execute

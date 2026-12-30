@@ -1,7 +1,10 @@
 package com.privatevault.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +25,10 @@ import java.util.concurrent.Executors
 // scripted actions reach it through the debug-only ScriptActivity.
 class MainActivity : Activity(), LockController.Listener {
 
+    companion object {
+        private const val NOTIFICATION_REQUEST = 5801
+    }
+
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var log: TextView
@@ -30,6 +37,9 @@ class MainActivity : Activity(), LockController.Listener {
     private val provider: KeystoreKeyProvider get() = vaults.provider
     private val lock: LockController get() = PvApp.of(this).lock
     private var started = false
+    // Phase 5B: settings for the next connect action.
+    @Volatile private var forceRelay = false
+    @Volatile private var payloadBytes = Sessions.DEFAULT_PAYLOAD
 
     // Public test seed; the same stream the host tests use.
     private val seed = "PRIVATEVAULT TEST ONLY SEED 0001".toByteArray(Charsets.US_ASCII)
@@ -173,6 +183,17 @@ class MainActivity : Activity(), LockController.Listener {
                 name == "account_status" -> ::accountStatus
                 name.startsWith("handle_check=") -> { { handleCheck(name.substringAfter('=')) } }
                 name.startsWith("find=") -> { { findUser(name.substringAfter('=')) } }
+                // Phase 5B: the connection to another user, its settings, the
+                // owner's serving key and log, the push registration.
+                name == "force_relay=1" -> { { forceRelay = true; say("connect: relay forced for the next connect") } }
+                name.startsWith("payload_mb=") -> { { payloadBytes = name.substringAfter('=').toLong() shl 20; say("connect: payload $payloadBytes bytes for the next connect") } }
+                name.startsWith("connect=") -> { { connect(name.substringAfter('=')) } }
+                name == "serve_status" -> { { for (l in ServeStatus.lines(PvApp.of(this))) say(l) } }
+                name == "serve_log_clear" -> { { ServeLog.clear(this); say("serve log: cleared") } }
+                name == "serve_key_issue" -> { { say("serving key: " + (PvApp.of(this).servingKeys?.issue() ?: "not available in this build")) } }
+                name == "serve_key_clear" -> { { say("serving key: " + (PvApp.of(this).servingKeys?.clear() ?: "not available in this build")) } }
+                name == "device_register" -> { { PvApp.of(this).devices.register(force = true); say("device: registration requested") } }
+                name == "notify_permission" -> { { requestNotifications() } }
                 else -> { { say("unknown action $name") } }
             }
             run(name, action)
@@ -258,11 +279,51 @@ class MainActivity : Activity(), LockController.Listener {
             val pk = app.identityKeys.ensure()
             val own = app.profiles.refreshOwn()
             if (own != null && app.profiles.publishKey(pk)) say("account: key published")
+            // Phase 5B: the push token for this install, and the notification
+            // permission the serving service needs for its notice.
+            app.devices.register(force = true)
+            requestNotifications()
             val mode = if (own == null) AccountActivity.MODE_PICKER else AccountActivity.MODE_PANEL
             main.post { startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_MODE, mode)) }
         } else {
             main.post { startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_MODE, AccountActivity.MODE_PANEL)) }
         }
+    }
+
+    private fun requestNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            say("notifications: allowed")
+            return
+        }
+        say("notifications: asking")
+        main.post { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST) }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIFICATION_REQUEST) {
+            say("notifications: " + if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) "allowed" else "denied")
+        }
+    }
+
+    // Phase 5B: one connection to the user behind the handle (docs/PHASE5B_DESIGN.md
+    // Section 13). The result line is the measurement record.
+    private fun connect(handle: String) {
+        val app = PvApp.of(this)
+        val p = app.profiles.find(handle)
+        if (p == null) {
+            say("connect: no such user")
+            return
+        }
+        if (p.identityPublicKey == null) {
+            say("connect: the user has no key")
+            return
+        }
+        val relay = forceRelay
+        forceRelay = false
+        say("connect: to @${p.handle}, relay ${if (relay) "forced" else "if needed"}, payload $payloadBytes bytes")
+        say(ConnectSession(app, p, relay, payloadBytes, ::say).run())
     }
 
     private fun accountStatus() {

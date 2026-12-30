@@ -21,15 +21,13 @@
         android:name="android.permission.USE_FINGERPRINT"
         tools:node="remove" />
 
-    <!-- Declared by androidx.media3:media3-common; the app has no network code. -->
-    <uses-permission
-        android:name="android.permission.ACCESS_NETWORK_STATE"
-        tools:node="remove" />
-    <!-- Declared by androidx.media3:media3-exoplayer; the app holds no wake
-         lock (the video surface keeps the screen on while playing). -->
-    <uses-permission
-        android:name="android.permission.WAKE_LOCK"
-        tools:node="remove" />
+    <!-- Phase 5B (docs/PHASE5B_DESIGN.md Sections 9 and 10). ACCESS_NETWORK_STATE
+         and WAKE_LOCK come from firebase-messaging and WebRTC, and ServeService
+         holds one partial wake lock for a session (D-069). The foreground
+         service answers a wake; the notification permission is asked at sign-in. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:name=".PvApp"
@@ -73,6 +71,27 @@
         <activity
             android:name=".AccountActivity"
             android:exported="false" />
+
+        <!-- Phase 5B: the serving session after a wake, and the FCM handler.
+             Neither is exported; FCM reaches the handler through Play services. -->
+        <service
+            android:name=".ServeService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".WakeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- firebase-common initializes from resources the google-services
+             plugin would generate; PvApp initializes Firebase itself (D-066). -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
 
         <!-- Exported by play-services-auth so Play services can report a
              revoked Google sign-in; the app has no revocation handling and

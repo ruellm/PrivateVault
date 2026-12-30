@@ -250,6 +250,7 @@ class AccountActivity : Activity(), LockController.Listener {
         signOut.setOnClickListener {
             setStatus("signing out")
             work {
+                app.devices.remove()
                 app.accounts.signOut()
                 app.profiles.clearCache()
                 main.post { finish() }
