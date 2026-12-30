@@ -1,3 +1,7 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Base64
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -8,6 +12,16 @@ plugins {
 val vcpkgRoot: String = System.getenv("VCPKG_ROOT")
     ?: throw GradleException("Set VCPKG_ROOT to the vcpkg checkout (see README.md).")
 
+// Account configuration (Stage 5A): the Supabase project URL, its public key,
+// and the Google Web client ID, read from android/secrets.properties, which git
+// ignores. secrets.properties.example lists the names. Missing file or missing
+// names give empty strings and the account features report "not configured".
+val secrets = Properties().also { p ->
+    val f = rootProject.file("secrets.properties")
+    if (f.isFile) f.inputStream().use { p.load(it) }
+}
+fun secret(name: String): String = "\"" + (secrets.getProperty(name) ?: "").trim().replace("\"", "") + "\""
+
 android {
     namespace = "com.privatevault.app"
     compileSdk = 36
@@ -17,9 +31,20 @@ android {
         applicationId = "com.privatevault.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.8.0"
+        versionCode = 9
+        versionName = "0.9.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "SUPABASE_URL", secret("SUPABASE_URL"))
+        buildConfigField("String", "SUPABASE_ANON_KEY", secret("SUPABASE_ANON_KEY"))
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", secret("GOOGLE_WEB_CLIENT_ID"))
+        // The two email test users for the instrumented tests against the
+        // project (D-058) travel as instrumentation arguments, base64 so the
+        // shell passes any character; they are never in an APK.
+        for (name in listOf("TEST_USER_A", "TEST_PASSWORD_A", "TEST_USER_B", "TEST_PASSWORD_B")) {
+            val value = (secrets.getProperty(name) ?: "").trim()
+            testInstrumentationRunnerArguments[name + "_B64"] = Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
+        }
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -86,9 +111,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 
     buildFeatures {
         buildConfig = true
@@ -98,6 +120,12 @@ android {
         // Use of a @RestrictTo API in app code fails the build.
         error += "RestrictedApi"
         abortOnError = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -122,6 +150,15 @@ dependencies {
     // the extractor declared for the key-frame investigation.
     debugImplementation("androidx.media3:media3-muxer:1.11.1")
     debugImplementation("androidx.media3:media3-extractor:1.11.1")
+
+    // Google sign-in through Credential Manager (Phase 5A, D-052). The
+    // Supabase calls use the platform HttpsURLConnection; no network library.
+    // googleid 1.2.1 is compiled with Kotlin 2.4, hence the Kotlin plugin
+    // version in settings.gradle.kts. Its biometric permissions and the
+    // exported revocation service are removed in the manifest (D-057).
+    implementation("androidx.credentials:credentials:1.6.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.6.0")
+    implementation("com.google.android.libraries.identity.googleid:googleid:1.2.1")
 
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:core:1.6.1")

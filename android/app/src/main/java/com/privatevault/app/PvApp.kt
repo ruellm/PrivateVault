@@ -24,6 +24,14 @@ class PvApp : Application() {
         private set
     lateinit var lock: LockController
         private set
+    // Phase 5A (docs/PHASE5A_DESIGN.md Section 4): the account session, the
+    // identity key of this installation, and the profile.
+    lateinit var identityKeys: IdentityKeys
+        private set
+    lateinit var accounts: AccountManager
+        private set
+    lateinit var profiles: ProfileRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -31,7 +39,15 @@ class PvApp : Application() {
         vaultSession = VaultSession(this)
         captureSession = CaptureSession(this, vaultSession)
         videoRecorder = VideoRecorder(this, vaultSession, captureSession)
-        lock = LockController(this, vaultSession, captureSession, videoRecorder)
+        identityKeys = IdentityKeys(vaultSession)
+        val service = SupabaseHttpAccountService(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_ANON_KEY)
+        accounts = AccountManager(service, SessionStore(this))
+        profiles = ProfileRepository(service, accounts)
+        lock = LockController(this, vaultSession, captureSession, videoRecorder, identityKeys)
+        lock.eraseHook = {
+            accounts.destroy()
+            profiles.clearCache()
+        }
         lock.start()
         // Lock triggers (docs/PHASE3A_DESIGN.md Section 5): the whole app
         // going to the background, and the screen turning off. Background

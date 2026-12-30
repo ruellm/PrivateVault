@@ -5,9 +5,21 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Audio in video recordings (Phase 3F, docs/PHASE3F_DESIGN.md 4.1). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Account layer only (Phase 5A, D-057): Supabase Auth and Postgrest
+         calls in SupabaseHttpAccountService. No other class opens a connection. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature
         android:name="android.hardware.camera.any"
         android:required="false" />
+
+    <!-- Declared by androidx.biometric, which androidx.credentials pulls in;
+         the app uses no biometric API (D-057). -->
+    <uses-permission
+        android:name="android.permission.USE_BIOMETRIC"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.USE_FINGERPRINT"
+        tools:node="remove" />
 
     <!-- Declared by androidx.media3:media3-common; the app has no network code. -->
     <uses-permission
@@ -57,6 +69,18 @@
         <activity
             android:name=".CaptureActivity"
             android:exported="false" />
+
+        <activity
+            android:name=".AccountActivity"
+            android:exported="false" />
+
+        <!-- Exported by play-services-auth so Play services can report a
+             revoked Google sign-in; the app has no revocation handling and
+             exports nothing but LockActivity (D-057). -->
+        <service
+            android:name="com.google.android.gms.auth.api.signin.RevocationBoundService"
+            tools:node="remove"
+            tools:ignore="MissingClass" />
 
         <!-- Added by androidx.profileinstaller (a transitive dependency). The
              app ships no baseline profile and wants no exported receiver. -->

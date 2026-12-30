@@ -808,3 +808,143 @@ without an audio track play silent and the status line says so from the index.
 
 Alternatives: an own focus listener (ExoPlayer has one); a persistent mute setting (a
 viewer-side convenience, not a vault setting).
+
+## D-051 Phase 4 attempted and dropped (2026-10-22, recorded 2026-12-29)
+
+Choice: Stage 4A (temporal interference against external cameras) was tried and
+stopped during Milestone D. Its finding: a 60 Hz panel leaves no pattern that a camera
+sees and the viewer does not (MIUI holds 60 Hz for every app request; 1 px patterns are
+invisible to cameras at 25 cm; at 60 Hz every balanced pattern but one is visible to the
+viewer). The work is archived outside the repository at `D:\pv-phase4\archive\`; nothing
+of it is in the tree. Its useful parts (recipient watermark, overlay hiding, capture
+detection) move into Stage 5C.
+
+Alternatives: keep the renderer behind a flag (dead code in every build); wait for a
+120 Hz device (the model does not depend on the device).
+
+## D-052 Account client: platform HTTPS behind one AccountService interface, no Supabase library (2026-12-29, approved at the Phase 5A checkpoint, CP-1)
+
+Choice: `HttpsURLConnection` and `org.json` against the Supabase Auth and Postgrest REST
+endpoints, wrapped in one `AccountService` interface that the rest of the app calls; no
+server call outside its implementation. Google sign-in through Android Credential
+Manager (`androidx.credentials` 1.6.0, Google ID library 1.2.1). Measured on the debug
+APK: +4.0 MB and +3 108 classes for this option, all of it the Credential Manager and
+Play services stack, against +14.9 MB and +10 704 classes with `supabase-kt` 3.8.0 and
+Ktor for the same five calls (`docs/PHASE5A_DESIGN.md` Section 2.3). The Kotlin plugin
+moves to 2.4.21 either way: the Google ID library 1.2.1 is compiled with Kotlin 2.4.
+
+Alternatives: `supabase-kt` (the brief's default; typed API and a Realtime module 5B may
+want, at ten times the size, with `kotlin-reflect`, a serialization plugin, and an
+`androidx.startup` initializer the manifest removes under D-013). The interface keeps
+the switch a one-file change if 5B needs the library.
+
+## D-053 Sign-in nonce: raw value to Supabase, SHA-256 hex to Google, skip-nonce-check off (2026-12-29, approved at the Phase 5A checkpoint; P5-7 confirmed by the Milestone A trial)
+
+Choice: 32 random bytes, base64url, as the raw nonce; Google receives its SHA-256 hex
+digest in `GetGoogleIdOption.setNonce`; Supabase receives the raw value with the ID
+token. Measured: the token's `nonce` claim equals the digest and Supabase refuses the
+same token with a different raw nonce (400 "Nonces mismatch").
+
+Alternatives: no nonce with "skip nonce check" on (a replayed ID token would open a
+session); the raw nonce to both (Supabase hashes the raw value it receives, so the
+claim would not match).
+
+## D-054 Identity key as one encrypted record beside vault.key, no new media type (2026-12-29, approved at the Phase 5A checkpoint, CP-2)
+
+Choice: `identity.pvo` in the vault directory, a version 1 object under the VMK whose
+plaintext is a 16-byte record header, the 32-byte Ed25519 public key, and the 64-byte
+secret key; written through a partial file and a rename; a second store is refused
+(`PV_ERR_DEST_EXISTS`); `pv_vault_destroy_files` removes it. The record is not under
+`objects/`, so the object list, the gallery, `verify_all`, the sweep, and delete never
+see it, and the item header's media type list stays 1 to 3.
+
+Alternatives: a media type 4 object under `objects/` (extends the item header list, shows
+in the gallery as an unknown item until hidden, is listed by `verify_all`, and could be
+deleted with the media); a key in Android Keystore (not portable, not inside the vault,
+and Ed25519 signing is not available on every device's Keystore).
+
+## D-055 Supabase session in an app-private file under a Keystore AES-GCM key (2026-12-29, approved at the Phase 5A checkpoint, CP-3)
+
+Choice: the session (access token, refresh token, expiry, user id) as JSON encrypted
+with a Keystore key (alias `pv_account_session`, no user authentication, no StrongBox
+requirement) in `files/account/session.bin`. Loaded at process start; unreadable means
+signed out. Sign-out and erase delete the file. The threat model records it as an
+account credential, not a vault key.
+
+Alternatives: `SharedPreferences` (a plain copy of app storage would carry usable
+tokens); inside the vault (a session must survive a lock and is not media); memory only
+(a sign-in on every process start).
+
+## D-056 Profiles schema: own-row policies, two security definer lookups, server-written plan (2026-12-29, approved at the Phase 5A checkpoint, CP-4 as amended by the developer)
+
+Choice: `profiles` keyed by the auth user id with `handle` (unique, `^[a-z0-9_]{3,20}$`,
+reserved `admin`, `support`, `privatevault`, `official`, `help` rejected by a check),
+`display_name` (40 characters), `identity_public_key` (32 bytes, base64),
+`key_updated_at` (set by a trigger on insert and on every key change), `plan` (`free` or
+`premium`, default `free`), `created_at`. Row-level security lets a signed-in user
+select, insert, and update their own row only; column grants leave `plan`,
+`key_updated_at`, and after the insert `handle` out of every client write. Other users
+are reached only through two `security definer` functions with a fixed `search_path`,
+executable by `authenticated` and not by `anon`: `find_profile(handle)` returns
+`user_id`, `handle`, `display_name`, `identity_public_key`, `key_updated_at` for an exact
+match; `handle_available(handle)` returns a boolean. No open listing, no prefix search,
+no email column anywhere outside `auth`. The migration is `supabase/migrations/0001_profiles.sql`,
+applied by hand in the dashboard.
+
+`user_id` is in the lookup result because 5C addresses a share record to a recipient by
+their user id (the stable key the share table's own policies compare with `auth.uid()`);
+handles are immutable in 5A but may not stay so. User ids are opaque and reachable only
+through an exact-handle lookup.
+
+Alternatives: an open select policy with column grants (lets any signed-in user list
+every profile); prefix search with `like` (enumerates handles); the plan in a separate
+table (one more join for one column).
+
+## D-057 INTERNET added; biometric permissions and the revocation service removed by merge rules (2026-12-29, approved at the Phase 5A checkpoint, CP-6)
+
+Choice: the main manifest declares `INTERNET` for the account layer. Merge rules remove
+`USE_BIOMETRIC` and `USE_FINGERPRINT` (declared by `androidx.biometric` 1.1.0, which
+`androidx.credentials` pulls in; the app uses no biometric API) and the exported
+`RevocationBoundService` of `play-services-auth` (lets Play services tell the app when
+the user revokes access in their Google account; the app has no revocation handling and
+exports nothing but `LockActivity`). The four hidden activities and the credentials
+metadata service stay: not exported, needed by the sign-in sheet. Release and benchmark
+manifests then carry `CAMERA`, `RECORD_AUDIO`, `INTERNET`.
+
+Alternatives: keep the permissions (two unused permissions in the manifest); keep the
+service (a second exported component).
+
+## D-058 T2 against the real project through two email test users in androidTest only (2026-12-29, approved at the Phase 5A checkpoint, CP-5 with a condition)
+
+Choice: the Email provider is enabled in the Supabase project with "Allow new users to
+sign up" off; the developer creates two synthetic test users by hand in the dashboard;
+their addresses and passwords live in `android/secrets.properties` and reach the
+instrumented tests as instrumentation runner arguments, never as `BuildConfig` fields of
+the app. `signInWithPassword` exists in the `androidTest` source set only. The product
+build keeps Google as the only sign-in.
+
+Alternatives: skip the server tests (T3 alone exercises the server); a service-role key
+in the tests (never in the app or the repository, brief P5-12).
+
+## D-059 Sign-ups open for Google only, enforced by a Before User Created hook (2026-12-30, Milestone E, developer's option 1)
+
+Choice: "Allow new users to sign up" is on in the Supabase project, and the Postgres
+function `pv_before_user_created` (`supabase/migrations/0002_signup_hook.sql`),
+registered as the Before User Created hook, refuses every new user whose provider is
+not `google` with a 403 and the message "Sign up with Google only.". Email and password
+sign-up through `/auth/v1/signup` with the publishable key is therefore refused by the
+server before any row exists. The two email test users of D-058 exist already and are
+unaffected; `signInWithPassword` stays in `androidTest` only. A T2 test
+(`AccountServiceTest.emailSignUpIsRefusedByTheHook`) sends a synthetic email sign-up
+and expects `Rejected`, then checks that a password sign-in with that address is refused.
+
+Why: the switch is project-wide. With it off, the first Google sign-in of the Xiaomi
+account was refused with `signup_disabled` (T3, 2026-12-30); the emulator account got
+in only because the Milestone A trial had created it. The D-058 condition "email
+sign-up stays off" cannot be met by the switch alone while Google sign-ups work.
+
+Alternatives: the switch on with no hook (anyone with the APK can create email
+accounts; refused by the developer); the switch off with users created by hand (no
+self-service Google sign-in, which is the product); an HTTP hook (needs a hosted
+endpoint and a secret; the Postgres function needs neither).
+

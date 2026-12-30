@@ -392,3 +392,50 @@ the codec, and the player hold is listed, not claimed. Design: `docs/PHASE3F_DES
 - On API 28 a silenced microphone delivers zeros and the recording continues.
 - The queue holds up to the video encoder lag of audio in guarded memory; a stalled
   encoder stops the recording at 2 MiB.
+
+## 13. Phase 5A additions: accounts, handles, device identity keys (approved 2026-12-29 at the Milestone B checkpoint, confirmed at Milestone E on both devices 2026-12-30)
+
+What Stage 5A claims, and only this: **the app can sign a user in with Google through
+Supabase, give them a unique handle, hold one Ed25519 key pair per installation inside
+the vault with its public half on the profile, and let one user find another by exact
+handle. The server sees sign-in events, profile rows and lookups, never media, vault
+metadata, or the vault keys.** Nothing here changes the vault format, the envelope
+providers, the item header, or the capture and viewer paths. Design:
+`docs/PHASE5A_DESIGN.md`, Section 11 of which lists the same threats.
+
+### 13.1 New assets
+
+| Asset | Where it lives | Lifetime |
+|---|---|---|
+| Google ID token and the nonce | the Credential Manager result and one request body to `/auth/v1/token`; never logged | one sign-in |
+| Supabase access token (JWT, about an hour) and refresh token | `AccountManager` in memory; `files/account/session.bin`, AES-GCM under the Keystore key `pv_account_session` | until sign-out, a refused refresh, or an erase |
+| Identity secret key (64 bytes) | `identity.pvo` beside `vault.key`, a version 1 object under the VMK; when loaded, guarded native memory behind a JNI handle | the installation; the loaded copy is wiped at every lock |
+| Identity public key (32 bytes) and its fingerprint | the profile row, the lookup results, the Account panel | the installation; replaced by a new install |
+| Handle, display name, plan | the `profiles` row; cached in `ProfileRepository` while the process lives | the account |
+| The email address | `auth.users` only; the app receives it inside the Google credential and does not keep it | the account |
+
+### 13.2 Threats and the Stage 5A position
+
+| # | Threat | Position |
+|---|---|---|
+| T60 | Session tokens copied from app storage | usable for account calls until revoked (sign-out calls logout; the dashboard revokes); they do not open the vault; the Keystore wrap stops a plain file copy from being enough, not a rooted device |
+| T61 | A forged or replayed ID token | Google signs it; Supabase checks the signature, audience, expiry and the nonce (measured: a mismatched nonce is refused with "Nonces mismatch") |
+| T62 | Another user writes my profile or reads my email | own-row policies and column grants (T2 `otherUsersRowCannotBeWritten`, `directSelectReturnsOnlyTheOwnRow`); the email has no path out of `auth` |
+| T63 | Enumeration of users | no listing and no prefix search; a lookup needs the exact handle, one per call (T2 `lookupReturnsPublicFieldsOnly`, `anonGetsNothing`); the server's rate limits are the only brake |
+| T64 | The server lies about a public key | 5A has no second channel; users compare fingerprints by eye (T3 did, both ways); a trust-on-first-use record is a 5C item |
+| T65 | Tracking by the server | the server sees sign-in times, profile reads, lookups and IP addresses; no media, no vault metadata, no vault keys |
+| T66 | A new install replaces a key | the profile shows the new key with a new `key_updated_at`; how peers are warned is 5C |
+| T67 | Network code reaching the vault | the account layer has no vault reference; the vault, capture and viewer code has no network class (checked by grep at Milestone E: `HttpsURLConnection` appears in `SupabaseHttpAccountService.kt` only, Credential Manager in `AccountManager.kt` only) |
+| T68 | Uncontrolled account creation | "Allow new users to sign up" is on, and the Before User Created hook refuses every provider but Google (T2 `emailSignUpIsRefusedByTheHook`); the publishable key alone creates no account |
+
+### 13.3 Residual risks
+
+- A rooted device, or a Keystore bug, exposes the session file; the tokens expire or
+  are revoked, the vault stays closed.
+- The access token lives about an hour after a sign-out on another path (Supabase's
+  logout revokes the refresh token; the bearer is not revoked, measured in T2).
+- Play services and the Credential Manager UI are outside the app; they see the Google
+  account, as they do for every app that signs in with Google.
+- Fingerprints are compared by eye; a user who skips the comparison trusts the server.
+- Supabase's rate limits, logging and retention are the provider's, not the app's.
+

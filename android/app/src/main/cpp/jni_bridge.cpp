@@ -1815,4 +1815,98 @@ Java_com_privatevault_app_NativeBridge_nativeProbeFreeDirect(JNIEnv* env, jclass
 }
 #endif
 
+// Phase 5A identity key (docs/PHASE5A_DESIGN.md Section 5). The secret key
+// never crosses into Java: ensure leaves it in guarded memory and returns a
+// handle, sign uses the handle, free wipes it.
+
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityExists(JNIEnv* env, jclass, jlong handle,
+                                                            jintArray out) {
+    if (!out || env->GetArrayLength(out) < 1) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    int present = 0;
+    int rc = pv_identity_exists(handle_to_vault(handle), &present);
+    if (rc == PV_OK) {
+        jint v = present;
+        env->SetIntArrayRegion(out, 0, 1, &v);
+    }
+    return rc;
+}
+
+// Loads the record of the vault, or generates and stores one when there is
+// none. On PV_OK public_out holds the public key and key_out[0] the handle
+// of the secret key in guarded memory.
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityEnsure(JNIEnv* env, jclass, jlong handle,
+                                                            jbyteArray public_out, jlongArray key_out) {
+    if (!public_out || env->GetArrayLength(public_out) != PV_IDENTITY_PUBLIC_BYTES || !key_out ||
+        env->GetArrayLength(key_out) < 1) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    pv_vault* v = handle_to_vault(handle);
+    void* mem = nullptr;
+    int rc = pv_secure_alloc(PV_IDENTITY_SECRET_BYTES, &mem);
+    if (rc != PV_OK) {
+        return rc;
+    }
+    uint8_t* secret = static_cast<uint8_t*>(mem);
+    uint8_t pk[PV_IDENTITY_PUBLIC_BYTES];
+    rc = pv_identity_load(v, pk, secret);
+    if (rc == PV_ERR_NOT_FOUND) {
+        rc = pv_identity_keypair(pk, secret);
+        if (rc == PV_OK) {
+            rc = pv_identity_store(v, pk, secret);
+            if (rc == PV_ERR_DEST_EXISTS) {
+                // Another caller stored a record first: take that one.
+                rc = pv_identity_load(v, pk, secret);
+            }
+        }
+    }
+    if (rc != PV_OK) {
+        pv_secure_free(mem, PV_IDENTITY_SECRET_BYTES);
+        return rc;
+    }
+    put_bytes(env, public_out, pk, sizeof(pk));
+    jlong h = static_cast<jlong>(reinterpret_cast<intptr_t>(mem));
+    env->SetLongArrayRegion(key_out, 0, 1, &h);
+    return PV_OK;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentitySign(JNIEnv* env, jclass, jlong key,
+                                                          jbyteArray msg, jbyteArray sig_out) {
+    std::vector<uint8_t> m;
+    if (key == 0 || !copy_bytes(env, msg, 0, m) || !sig_out ||
+        env->GetArrayLength(sig_out) != PV_IDENTITY_SIGNATURE_BYTES) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    const uint8_t* secret = reinterpret_cast<const uint8_t*>(static_cast<intptr_t>(key));
+    uint8_t sig[PV_IDENTITY_SIGNATURE_BYTES];
+    int rc = pv_identity_sign(secret, m.data(), m.size(), sig);
+    if (rc == PV_OK) {
+        put_bytes(env, sig_out, sig, sizeof(sig));
+    }
+    return rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityVerify(JNIEnv* env, jclass, jbyteArray public_key,
+                                                            jbyteArray msg, jbyteArray sig) {
+    std::vector<uint8_t> pk, m, s;
+    if (!copy_bytes(env, public_key, PV_IDENTITY_PUBLIC_BYTES, pk) || !copy_bytes(env, msg, 0, m) ||
+        !copy_bytes(env, sig, PV_IDENTITY_SIGNATURE_BYTES, s)) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    return pv_identity_verify(pk.data(), m.data(), m.size(), s.data());
+}
+
+// Wipes and frees a secret key handle from nativeIdentityEnsure. 0 is ignored.
+JNIEXPORT void JNICALL
+Java_com_privatevault_app_NativeBridge_nativeIdentityFree(JNIEnv*, jclass, jlong key) {
+    if (key != 0) {
+        pv_secure_free(reinterpret_cast<void*>(static_cast<intptr_t>(key)), PV_IDENTITY_SECRET_BYTES);
+    }
+}
+
 }

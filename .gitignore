@@ -37,3 +37,4 @@ tests/generated/
 # Local scratch
 *.log
 *.tmp
+android/secrets.properties

@@ -1,0 +1,210 @@
+package com.privatevault.app
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+
+// AccountService over the Supabase Auth and Postgrest REST endpoints with
+// the platform HttpsURLConnection (D-052). This is the only class in the
+// app that opens a network connection. Error messages carry the HTTP status
+// and the Supabase error code; never a token, a body, or an address.
+open class SupabaseHttpAccountService(private val baseUrl: String, private val apiKey: String) : AccountService {
+
+    companion object {
+        const val CONNECT_TIMEOUT_MS = 5000
+        const val READ_TIMEOUT_MS = 15000
+        private const val PROFILE_COLUMNS = "user_id,handle,display_name,identity_public_key,key_updated_at,plan,created_at"
+    }
+
+    protected class Response(val status: Int, val body: String) {
+        fun json(): JSONObject = try {
+            JSONObject(body)
+        } catch (e: JSONException) {
+            throw AccountException(AccountException.Kind.Protocol, null, "status $status: body is not a JSON object")
+        }
+
+        fun jsonArray(): JSONArray = try {
+            JSONArray(body)
+        } catch (e: JSONException) {
+            throw AccountException(AccountException.Kind.Protocol, null, "status $status: body is not a JSON array")
+        }
+    }
+
+    private fun configured() {
+        if (baseUrl.isEmpty() || apiKey.isEmpty()) {
+            throw AccountException(AccountException.Kind.NotConfigured, null, "account service not configured")
+        }
+    }
+
+    // One HTTPS request. Throws Offline for any transport failure and maps
+    // error statuses to AccountException kinds; a 2xx comes back as is.
+    protected fun request(method: String, path: String, bearer: String?, body: String?, prefer: String? = null): Response {
+        configured()
+        val conn = try {
+            URL(baseUrl + path).openConnection() as HttpURLConnection
+        } catch (e: IOException) {
+            throw AccountException(AccountException.Kind.Offline, null, "cannot open connection")
+        }
+        if (conn !is HttpsURLConnection && !baseUrl.startsWith("http://127.0.0.1")) {
+            throw AccountException(AccountException.Kind.Protocol, null, "not an https url")
+        }
+        try {
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            conn.requestMethod = method
+            conn.setRequestProperty("apikey", apiKey)
+            conn.setRequestProperty("Accept", "application/json")
+            if (bearer != null) conn.setRequestProperty("Authorization", "Bearer $bearer")
+            if (prefer != null) conn.setRequestProperty("Prefer", prefer)
+            if (body != null) {
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.doOutput = true
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val status = conn.responseCode
+            val stream = if (status >= 400) conn.errorStream else conn.inputStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (status in 200..299) return Response(status, text)
+            throw mapError(status, text)
+        } catch (e: IOException) {
+            throw AccountException(AccountException.Kind.Offline, null, "network: ${e.javaClass.simpleName}")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    // Supabase error bodies: Postgrest {code, message, details, hint}, Auth
+    // {error_code, msg} or {error, error_description}. Only the code travels.
+    private fun mapError(status: Int, text: String): AccountException {
+        var code: String? = null
+        try {
+            val o = JSONObject(text)
+            code = when {
+                o.has("code") && o.get("code") is String -> o.getString("code")
+                o.has("error_code") -> o.getString("error_code")
+                o.has("error") && o.get("error") is String -> o.getString("error")
+                else -> null
+            }
+        } catch (e: JSONException) {
+        }
+        val kind = when {
+            status == 401 -> AccountException.Kind.Unauthorized
+            code == "23505" -> AccountException.Kind.Conflict
+            code == "23514" || code == "42501" || code == "23502" || code == "22P02" -> AccountException.Kind.Rejected
+            status == 403 -> AccountException.Kind.Rejected
+            status == 409 -> AccountException.Kind.Conflict
+            status >= 500 -> AccountException.Kind.Unavailable
+            status == 400 || status == 422 -> AccountException.Kind.Rejected
+            else -> AccountException.Kind.Protocol
+        }
+        return AccountException(kind, code, "status $status" + (if (code != null) " code $code" else ""))
+    }
+
+    private fun sessionOf(o: JSONObject): Session {
+        val access = o.optString("access_token", "")
+        val refresh = o.optString("refresh_token", "")
+        val expiresIn = o.optLong("expires_in", 3600L)
+        val user = o.optJSONObject("user")
+        val id = user?.optString("id", "") ?: ""
+        if (access.isEmpty() || refresh.isEmpty() || id.isEmpty()) {
+            throw AccountException(AccountException.Kind.Protocol, null, "session fields missing")
+        }
+        return Session(access, refresh, System.currentTimeMillis() + expiresIn * 1000L, id)
+    }
+
+    override fun signInWithGoogleIdToken(idToken: String, rawNonce: String): Session {
+        val body = JSONObject().put("provider", "google").put("id_token", idToken).put("nonce", rawNonce)
+        return sessionOf(request("POST", "/auth/v1/token?grant_type=id_token", null, body.toString()).json())
+    }
+
+    override fun refresh(session: Session): Session {
+        val body = JSONObject().put("refresh_token", session.refreshToken)
+        return sessionOf(request("POST", "/auth/v1/token?grant_type=refresh_token", null, body.toString()).json())
+    }
+
+    override fun signOut(session: Session) {
+        request("POST", "/auth/v1/logout?scope=global", session.accessToken, "")
+    }
+
+    private fun keyOf(o: JSONObject): ByteArray? {
+        if (o.isNull("identity_public_key")) return null
+        val b = try {
+            Base64.decode(o.getString("identity_public_key"), Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            throw AccountException(AccountException.Kind.Protocol, null, "public key is not base64")
+        }
+        if (b.size != NativeBridge.IDENTITY_PUBLIC_BYTES) {
+            throw AccountException(AccountException.Kind.Protocol, null, "public key has ${b.size} bytes")
+        }
+        return b
+    }
+
+    private fun textOrNull(o: JSONObject, name: String): String? = if (o.isNull(name)) null else o.getString(name)
+
+    private fun profileOf(o: JSONObject): Profile = try {
+        Profile(
+            o.getString("user_id"), o.getString("handle"), o.optString("display_name", ""), keyOf(o),
+            textOrNull(o, "key_updated_at"), o.optString("plan", "free"), o.optString("created_at", "")
+        )
+    } catch (e: JSONException) {
+        throw AccountException(AccountException.Kind.Protocol, null, "profile fields missing")
+    }
+
+    private fun peerOf(o: JSONObject): PeerProfile = try {
+        PeerProfile(o.getString("user_id"), o.getString("handle"), o.optString("display_name", ""), keyOf(o), textOrNull(o, "key_updated_at"))
+    } catch (e: JSONException) {
+        throw AccountException(AccountException.Kind.Protocol, null, "lookup fields missing")
+    }
+
+    override fun ownProfile(session: Session): Profile? {
+        val rows = request("GET", "/rest/v1/profiles?select=$PROFILE_COLUMNS", session.accessToken, null).jsonArray()
+        if (rows.length() == 0) return null
+        if (rows.length() > 1) throw AccountException(AccountException.Kind.Protocol, null, "${rows.length()} own rows")
+        return profileOf(rows.getJSONObject(0))
+    }
+
+    private fun encodeKey(publicKey: ByteArray): String = Base64.encodeToString(publicKey, Base64.NO_WRAP)
+
+    override fun createProfile(session: Session, handle: String, displayName: String, publicKey: ByteArray?): Profile {
+        val body = JSONObject().put("user_id", session.userId).put("handle", handle).put("display_name", displayName)
+        if (publicKey != null) body.put("identity_public_key", encodeKey(publicKey))
+        val rows = request("POST", "/rest/v1/profiles?select=$PROFILE_COLUMNS", session.accessToken, body.toString(), "return=representation").jsonArray()
+        if (rows.length() != 1) throw AccountException(AccountException.Kind.Protocol, null, "insert returned ${rows.length()} rows")
+        return profileOf(rows.getJSONObject(0))
+    }
+
+    override fun updateProfile(session: Session, displayName: String?, publicKey: ByteArray?): Profile {
+        val body = JSONObject()
+        if (displayName != null) body.put("display_name", displayName)
+        if (publicKey != null) body.put("identity_public_key", encodeKey(publicKey))
+        val rows = request(
+            "PATCH", "/rest/v1/profiles?user_id=eq.${session.userId}&select=$PROFILE_COLUMNS",
+            session.accessToken, body.toString(), "return=representation"
+        ).jsonArray()
+        if (rows.length() != 1) throw AccountException(AccountException.Kind.Protocol, null, "update returned ${rows.length()} rows")
+        return profileOf(rows.getJSONObject(0))
+    }
+
+    override fun handleAvailable(session: Session, handle: String): Boolean {
+        val body = JSONObject().put("handle", handle)
+        val text = request("POST", "/rest/v1/rpc/handle_available", session.accessToken, body.toString()).body.trim()
+        return when (text) {
+            "true" -> true
+            "false" -> false
+            else -> throw AccountException(AccountException.Kind.Protocol, null, "handle_available did not return a boolean")
+        }
+    }
+
+    override fun findProfile(session: Session, handle: String): PeerProfile? {
+        val body = JSONObject().put("handle", handle)
+        val rows = request("POST", "/rest/v1/rpc/find_profile", session.accessToken, body.toString()).jsonArray()
+        if (rows.length() == 0) return null
+        if (rows.length() > 1) throw AccountException(AccountException.Kind.Protocol, null, "${rows.length()} rows for one handle")
+        return peerOf(rows.getJSONObject(0))
+    }
+}

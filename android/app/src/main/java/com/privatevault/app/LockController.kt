@@ -17,8 +17,12 @@ class LockController(
     private val context: Context,
     private val vaults: VaultSession,
     private val captures: CaptureSession,
-    private val recorder: VideoRecorder? = null
+    private val recorder: VideoRecorder? = null,
+    private val identity: IdentityKeys? = null
 ) {
+    // Runs inside erase after the vault files are gone (the account session).
+    @Volatile var eraseHook: (() -> Unit)? = null
+
     companion object {
         const val TAG = "PrivateVault"
         const val PREFS = "privatevault_lock"
@@ -434,6 +438,7 @@ class LockController(
             val idle = captures.drain(DRAIN_MS)
             if (!idle) Log.i(TAG, "lock: encrypt still running after ${DRAIN_MS} ms, waiting")
             captures.awaitIdle()
+            identity?.wipe()
             vaults.close()
             setState(LockState.LOCKED)
             Log.i(TAG, "lock: locked")
@@ -463,7 +468,9 @@ class LockController(
     private fun eraseFiles(): Int {
         if (legacy.keyExists()) legacy.deleteKey()
         for (a in hmac.aliases()) hmac.delete(a)
+        identity?.wipe()
         val rc = NativeBridge.nativeVaultDestroyFiles(dir.absolutePath)
+        eraseHook?.invoke()
         attempts.reset()
         prefs.edit().remove(K_ALIAS).putBoolean(K_ERASE_PENDING, rc != NativeBridge.OK).commit()
         return rc

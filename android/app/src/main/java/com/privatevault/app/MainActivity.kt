@@ -83,6 +83,9 @@ class MainActivity : Activity(), LockController.Listener {
         button("Truncation test") { truncationTest() }
         button("Wrong key test") { wrongKeyTest() }
         button("Keystore security level") { securityLevel() }
+        val accounts = PvApp.of(this).accounts
+        val accountLabel = if (accounts.signedIn) "Account" + (PvApp.of(this).profiles.own?.let { " (@${it.handle})" } ?: "") else "Sign in with Google"
+        button(accountLabel) { account() }
         button("Lock") { lock.lock("manual") }
         button("Change PIN") { main.post { startActivity(Intent(this, LockActivity::class.java).putExtra(LockActivity.EXTRA_MODE, LockActivity.MODE_CHANGE)) } }
         button("Erase vault") { main.post { startActivity(Intent(this, LockActivity::class.java).putExtra(LockActivity.EXTRA_MODE, LockActivity.MODE_ERASE)) } }
@@ -166,6 +169,10 @@ class MainActivity : Activity(), LockController.Listener {
                     val action = VideoProbes.vaultAction
                     if (action == null) say("$name: not available in this build") else action(name, requireVault(), ::say)
                 } }
+                // Phase 5A: account state, handle check, lookup by exact handle.
+                name == "account_status" -> ::accountStatus
+                name.startsWith("handle_check=") -> { { handleCheck(name.substringAfter('=')) } }
+                name.startsWith("find=") -> { { findUser(name.substringAfter('=')) } }
                 else -> { { say("unknown action $name") } }
             }
             run(name, action)
@@ -231,6 +238,59 @@ class MainActivity : Activity(), LockController.Listener {
     }
 
     private fun requireVault(): Vault = vaults.vault ?: throw IllegalStateException("vault not open")
+
+    // Phase 5A. Signed out: the Google sign-in flow (docs/PHASE5A_DESIGN.md
+    // Section 4.2), then the handle picker or the account panel. Signed in:
+    // the account panel.
+    private fun account() {
+        val app = PvApp.of(this)
+        if (!app.accounts.signedIn) {
+            say("account: signing in")
+            try {
+                app.accounts.signIn(this, BuildConfig.GOOGLE_WEB_CLIENT_ID)
+            } catch (e: AccountManager.SignInFailed) {
+                say("account: ${e.message}")
+                return
+            } catch (e: AccountException) {
+                say("account: sign-in rejected (${e.kind}${e.code?.let { ", $it" } ?: ""})")
+                return
+            }
+            val pk = app.identityKeys.ensure()
+            val own = app.profiles.refreshOwn()
+            if (own != null && app.profiles.publishKey(pk)) say("account: key published")
+            val mode = if (own == null) AccountActivity.MODE_PICKER else AccountActivity.MODE_PANEL
+            main.post { startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_MODE, mode)) }
+        } else {
+            main.post { startActivity(Intent(this, AccountActivity::class.java).putExtra(AccountActivity.EXTRA_MODE, AccountActivity.MODE_PANEL)) }
+        }
+    }
+
+    private fun accountStatus() {
+        val app = PvApp.of(this)
+        if (!app.accounts.signedIn) {
+            say("account: signed out, key loaded ${app.identityKeys.loaded}, record ${requireVault().identityExists()}")
+            return
+        }
+        val own = app.profiles.refreshOwn()
+        val pk = app.identityKeys.ensure()
+        say(
+            "account: signed in, handle ${own?.handle ?: "(none)"}, plan ${own?.plan ?: "(none)"}, " +
+                "profile key ${IdentityKeys.fingerprint(own?.identityPublicKey)}, device key ${IdentityKeys.fingerprint(pk)}, " +
+                "key loaded ${app.identityKeys.loaded}"
+        )
+    }
+
+    private fun handleCheck(handle: String) {
+        val app = PvApp.of(this)
+        val h = Handles.normalize(handle)
+        say("handle_check: $h ${if (!Handles.allowed(h)) "not allowed" else if (app.profiles.handleAvailable(h)) "available" else "taken"}")
+    }
+
+    private fun findUser(handle: String) {
+        val app = PvApp.of(this)
+        val p = app.profiles.find(handle)
+        say(if (p == null) "find: no such user" else "find: @${p.handle}, ${p.displayName}, key ${IdentityKeys.fingerprint(p.identityPublicKey)}")
+    }
 
     private fun status() {
         say("vault open: ${vaults.vault != null}, lock state ${lock.state}, kind ${lock.vaultKind()}")

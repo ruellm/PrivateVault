@@ -127,6 +127,24 @@ class Vault private constructor(val dir: File, private var handle: Long) {
         }
     }
 
+    // Phase 5A: the identity key record beside vault.key.
+
+    fun identityExists(): Boolean = withHandle("identity exists") { h ->
+        val out = IntArray(1)
+        val rc = NativeBridge.nativeIdentityExists(h, out)
+        if (rc != NativeBridge.OK) throw CoreException(rc, "identity exists")
+        out[0] != 0
+    }
+
+    // Loads or creates the record. Returns the public key; keyOut[0] gets the
+    // native handle of the secret key, owned by the caller.
+    fun identityEnsure(keyOut: LongArray): ByteArray = withHandle("identity ensure") { h ->
+        val pk = ByteArray(NativeBridge.IDENTITY_PUBLIC_BYTES)
+        val rc = NativeBridge.nativeIdentityEnsure(h, pk, keyOut)
+        if (rc != NativeBridge.OK) throw CoreException(rc, "identity ensure", NativeBridge.nativeLastOsError())
+        pk
+    }
+
     // Phase 3B: viewer support.
 
     class ObjectEntry(val id: ByteArray, val size: Long, val mtime: Long) {

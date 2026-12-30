@@ -61,6 +61,11 @@ extern "C" {
 #define PV_ERR_SEGMENT_STATE 31
 // Audio queue code (Phase 3F). See docs/PHASE3F_DESIGN.md Section 4.7.
 #define PV_ERR_AUDIO_QUEUE_FULL 32
+// Identity key codes (Phase 5A). See docs/PHASE5A_DESIGN.md Section 5.
+// VERIFY: the signature does not verify. NOT_IDENTITY: the decrypted
+// identity file is not an identity key record.
+#define PV_ERR_IDENTITY_VERIFY 33
+#define PV_ERR_NOT_IDENTITY 34
 
 // Sizes fixed by the format. Key sizes equal the libsodium constants; the
 // core checks that at compile time.
@@ -576,6 +581,33 @@ int pv_audio_queue_move(pv_audio_queue* q, pv_segment_writer* w, uint64_t base_u
 int pv_audio_queue_stats(const pv_audio_queue* q, size_t* bytes_out, uint32_t* frames_out, uint64_t* head_pts_out);
 // Wipes and frees. NULL is ignored.
 void pv_audio_queue_close(pv_audio_queue* q);
+
+// Device identity key (Phase 5A, docs/PHASE5A_DESIGN.md Section 5). Ed25519
+// through libsodium crypto_sign. keypair fills both halves; the caller keeps
+// the secret key in guarded memory (pv_secure_alloc) and wipes it. sign and
+// verify take detached signatures of PV_IDENTITY_SIGNATURE_BYTES; verify
+// returns PV_ERR_IDENTITY_VERIFY when the signature does not match.
+#define PV_IDENTITY_PUBLIC_BYTES 32
+#define PV_IDENTITY_SECRET_BYTES 64
+#define PV_IDENTITY_SIGNATURE_BYTES 64
+int pv_identity_keypair(uint8_t* public_out, uint8_t* secret_out);
+int pv_identity_sign(const uint8_t* secret, const uint8_t* msg, size_t len, uint8_t* sig_out);
+int pv_identity_verify(const uint8_t* public_key, const uint8_t* msg, size_t len,
+                       const uint8_t* sig);
+
+// The identity key record of a vault: the file dir/identity.pvo beside
+// vault.key, written with the version 1 object format under the VMK. The
+// plaintext is a 16-byte header (magic "PVIDKEY1", u16 version 1, u16 key
+// type 1 for Ed25519, u32 zero) followed by the 32-byte public key and the
+// 64-byte secret key. store writes through identity.pvo.partial and a rename
+// and refuses an existing record with PV_ERR_DEST_EXISTS. load decrypts into
+// the two caller buffers and zeroes both on any failure; a wrong VMK fails
+// as for any object (PV_ERR_WRONG_VMK or PV_ERR_AUTH_FAILED); a plaintext
+// that is not a record gives PV_ERR_NOT_IDENTITY; a missing file
+// PV_ERR_NOT_FOUND. pv_vault_destroy_files removes the record and its partial.
+int pv_identity_store(pv_vault* v, const uint8_t* public_key, const uint8_t* secret);
+int pv_identity_load(pv_vault* v, uint8_t* public_out, uint8_t* secret_out);
+int pv_identity_exists(pv_vault* v, int* out_exists);
 
 #ifdef __cplusplus
 }

@@ -48,6 +48,11 @@ object NativeBridge {
     const val SEGMENT_MAX_SAMPLES_PER_FRAGMENT = 1024
     // Audio (Phase 3F).
     const val ERR_AUDIO_QUEUE_FULL = 32
+    // Phase 5A identity key (docs/PHASE5A_DESIGN.md Section 5).
+    const val ERR_IDENTITY_VERIFY = 33
+    const val ERR_NOT_IDENTITY = 34
+    const val IDENTITY_PUBLIC_BYTES = 32
+    const val IDENTITY_SIGNATURE_BYTES = 64
     const val SEGMENT_MAX_AUDIO_SAMPLES_PER_FRAGMENT = 512
     const val SEGMENT_AUDIO_STAGE_BYTES = 512L shl 10
     const val SEGMENT_AUDIO_FRAME = 1024
@@ -183,6 +188,16 @@ object NativeBridge {
     // [media_type, rotation, width, height, created_unix_ms, payload_len,
     // header_len, plaintext_len].
     external fun nativeObjectItemHeader(handle: Long, id: ByteArray, infoOut: LongArray): Int
+
+    // Phase 5A identity key. ensure loads the record of the vault or creates
+    // one; on OK publicOut holds the public key and keyOut[0] a handle of the
+    // secret key in guarded native memory, given back to nativeIdentityFree.
+    // The secret key never reaches the Java heap.
+    external fun nativeIdentityExists(handle: Long, out: IntArray): Int
+    external fun nativeIdentityEnsure(handle: Long, publicOut: ByteArray, keyOut: LongArray): Int
+    external fun nativeIdentitySign(key: Long, msg: ByteArray, sigOut: ByteArray): Int
+    external fun nativeIdentityVerify(publicKey: ByteArray, msg: ByteArray, sig: ByteArray): Int
+    external fun nativeIdentityFree(key: Long)
 
     // Phase 3C video index (docs/PHASE3C_DESIGN.md Section 4.4). The header is a
     // LongArray of 13: [version, header_len, video_codec, rotation, width, height,

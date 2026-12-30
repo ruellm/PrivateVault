@@ -377,6 +377,14 @@ int vault_destroy_files(const std::string& dir) {
     if (rc != PV_OK) {
         return rc;
     }
+    rc = remove_if_present(fs::join(dir, kIdentityFileName));
+    if (rc != PV_OK) {
+        return rc;
+    }
+    rc = remove_if_present(fs::join(dir, kIdentityPartialName));
+    if (rc != PV_OK) {
+        return rc;
+    }
     rc = fs::remove_dir(dir);
     return rc == PV_ERR_NOT_FOUND ? PV_OK : rc;
 }

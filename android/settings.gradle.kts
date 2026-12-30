@@ -6,7 +6,9 @@ pluginManagement {
     }
     plugins {
         id("com.android.application") version "8.9.3"
-        id("org.jetbrains.kotlin.android") version "2.1.10"
+        // Kotlin 2.4: the Google ID library 1.2.1 is compiled with Kotlin 2.4
+        // and the 2.1 compiler refuses its metadata (docs/PHASE5A_DESIGN.md 2.3).
+        id("org.jetbrains.kotlin.android") version "2.4.21"
     }
 }
 

@@ -16,6 +16,9 @@ namespace pv {
 constexpr const char* kObjectsDirName = "objects";
 constexpr const char* kKeyFileName = "vault.key";
 constexpr const char* kKeyPartialName = "vault.key.partial";
+// The identity key record (Phase 5A, identity.cpp).
+constexpr const char* kIdentityFileName = "identity.pvo";
+constexpr const char* kIdentityPartialName = "identity.pvo.partial";
 
 // Checks dir/objects, removes stale .partial objects, copies vmk into guarded
 // memory, and returns a new handle. Arguments are already validated.

@@ -195,7 +195,8 @@ from the manifest, so it never fired (D-020). The trigger counts started activit
 
 - No TrueCrypt or VeraCrypt code (`docs/CONTAINER_FEASIBILITY.md`).
 - No test framework beyond CTest (`docs/DECISIONS.md` D-002).
-- No networking, analytics, or advertising libraries on Android.
+- No analytics or advertising libraries on Android. No HTTP client library: the Stage 5A
+  account layer uses the platform `HttpsURLConnection` (Phase 5A section below).
 
 ## Phase 3E (2026-10-21)
 
@@ -220,3 +221,34 @@ audio: debug 21 253 028, benchmark 15 882 043, release (unsigned) 15 873 851 byt
 release 2577; `androidx.camera.video` 0. Merged release and benchmark manifests:
 `CAMERA` and `RECORD_AUDIO` (plus the AGP-declared `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`),
 six activities, `LockActivity` the only export.
+
+## Phase 5A (Milestone D, 2026-12-30)
+
+Added in every variant (`implementation`), for Google sign-in through Android Credential
+Manager (`docs/PHASE5A_DESIGN.md` Sections 2.3 and 3, D-052):
+
+| Library | Version | Pulls in (resolved on the release classpath) |
+|---|---|---|
+| `androidx.credentials:credentials` | 1.6.0 | none new |
+| `androidx.credentials:credentials-play-services-auth` | 1.6.0 | `play-services-auth` 21.1.1, `play-services-fido` 21.0.0, `play-services-identity-credentials` 16.0.0-alpha08, `play-services-auth-base` 18.0.10, `play-services-auth-api-phone` 18.0.2, `play-services-auth-blockstore` 16.4.0, `play-services-base` 18.5.0, `play-services-basement` 18.5.0, `play-services-tasks` 18.2.0 |
+| `com.google.android.libraries.identity.googleid:googleid` | 1.2.1 | depends on credentials 1.6.0; compiled with Kotlin 2.4.0, which forced the Kotlin plugin from 2.1.10 to 2.4.21 |
+
+No Supabase library, no Ktor, no serialization plugin (both measured and rejected,
+design Section 2.3). The server calls use the platform `HttpsURLConnection` and
+`org.json`; the session file uses Android Keystore AES-GCM; the identity key uses the
+core (libsodium `crypto_sign`). Kotlin plugin 2.4.21 warns that Gradle 8.11.1 is
+deprecated for Kotlin 2.5; Gradle and AGP 8.9.3 unchanged (brief rule 4).
+
+Measured (build `d-all.sh d5`, lint 0 errors 83 warnings): APK sizes debug 25 460 440,
+benchmark 19 374 501, release (unsigned) 19 366 309 bytes (3F: 20 534 304, 15 882 043,
+15 873 851; the release growth of 3 492 458 bytes is the Play auth and FIDO code that
+`credentials-play-services-auth` brings); classes defined debug 15 507, benchmark and
+release 15 337 (3F debug 12 342); media3 classes unchanged (debug 2637, others 2577);
+`androidx.camera.video` 0. Merged release and benchmark manifests: `CAMERA`,
+`RECORD_AUDIO`, `INTERNET` (plus the AGP `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`);
+seven own activities with `LockActivity` the only export; four library activities, all
+`exported=false` (two Credential Manager hidden activities, `SignInHubActivity`,
+`GoogleApiActivity`); two services, neither exported (`MetadataHolderService` from
+CameraX as before, `CredentialProviderMetadataHolder`); `USE_BIOMETRIC`,
+`USE_FINGERPRINT` and the exported `RevocationBoundService` removed by merge rules
+(D-057). The debug variant adds `ScriptActivity` (exported) and `VideoProbeActivity`.
