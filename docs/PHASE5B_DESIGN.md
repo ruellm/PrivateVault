@@ -415,7 +415,12 @@ Request: `POST`, bearer user JWT, JSON `{"target": "<user id>", "sid": "<32 hex>
    error, `INVALID_ARGUMENT` included, keeps the row and answers 502
    `{"error":"fcm","status":<FCM http status>,"code":<FCM status word>,"detail":<FCM's
    error sentence, 160 characters at most, never the token>}` (checkpoint change 8; the
-   viewer logs status, code and sentence after `wake Failed`). Success 200
+   viewer logs status, code and sentence after `wake Failed`). The `code` and `detail`
+   fields exist for the R&D builds, where the viewer's log is the only way to see why
+   FCM refused a send; before release the 502 body goes back to the status code only
+   (`{"error":"fcm","status":<FCM http status>}`), so a caller learns nothing about
+   another user's device beyond the failure (recorded 2026-12-30 for the Phase 6
+   checklist). Success 200
    `{"sent": true}`. Neither the token nor the FCM message name is returned or logged.
 
 Secrets: `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` (the

@@ -3,7 +3,22 @@
 Working log for Claude Code sessions. Updated after each milestone. Newest state first.
 Brief: `docs/PHASE5B_BRIEF.md` (supplied by the developer).
 
-## Current state (2026-12-30)
+## Current state (2026-12-30, evening)
+
+Milestone E in progress: the first group of Section 6 cells is measured (log below):
+foreground unlocked, background (Home), process killed with `am kill`, and forced
+Doze, 20 attempts each, phone on Wi-Fi with mobile data off, local relay. **80 of 80
+attempts succeeded**; the median wake to channel open is 3.5 to 4.7 s per cell, the
+worst 5.8 s; every wake was delivered at high priority and every foreground service
+started. Not run yet: screen-off (USB unplugged), the two swiped cells, the mobile-data
+and relay-forced cells (hosted relay from 2027-01-04), the one-hour idle battery
+observation, the `POST_NOTIFICATIONS` denied case, the benchmark repeats, `leak_scan`,
+`serve_key_clear`, and the test report. The phone holds the debug 0.10.0 with a serving
+key issued at 20:14 (expires after 24 h) and 81 records in `serve_log.txt`; MIUI
+settings untouched. Relay, emulator and Gradle daemons stopped. New helper scripts
+(not committed, `build/p5b/`): `e-turn-check.py`, `cells.sh <fg|bg|kill|doze> <n>
+[tag]`, `e-summary.py <tag>`; results `E-<cell>.tsv`, `.out`, `-emu.txt`, `-phone.txt`,
+`-serve_log.txt`.
 
 Milestone D done (2026-12-30, log below): the Stage 5B Android code is in (signaling
 client, signed messages, peer session, wake receiver, serving service, device
@@ -410,3 +425,75 @@ actions> <log>`. Logs under `build/p5b/`. Every Gradle call sets
     device logs found no address, key, token or email. Nothing committed. T2 was last
     run in full before item 8; the changes since are the wake detail fields, the data
     key rename and the `unlocked` entry, exercised by item 9 and by lint.
+
+## Milestone E log (2026-12-30, first group of cells)
+
+1. `git status` clean on `main` at `bb0223e` (Phase 5B Milestones A to D committed).
+   Phone: debug 0.10.0, Wi-Fi connected, mobile data off (`settings get global
+   mobile_data` 0; the two LTE agents in `dumpsys connectivity` are IMS only), USB
+   powered, battery 100 %, screen timeout 10 min, stay-awake off, Doze enabled.
+   Emulator booted with a window (`emu-start-window.sh`), debug 0.10.0, unlocks in
+   4.1 s, signed in as `@drulz_emu`, profile key equal to the device key. The relay
+   firewall rule of Milestone C is still present.
+2. Pre-check (`python -I build/p5b/e-turn-check.py`, relay started with `run.sh`):
+   the deployed `turn-credentials` issued a credential with username
+   `<expiry>:<caller>` 3600 s ahead; the host in its `turn:` URLs is an IPv4 literal
+   equal to this PC's current Wi-Fi address; the credential made one allocation on the
+   local relay (relay port 49197). Neither the address nor the credential was printed.
+3. Serving key: the developer unlocked the app on the phone; `d-check.sh phone
+   serve_log_clear,serve_key_issue,serve_status` (log `E1-key-phone.txt`): unlock
+   12.6 s, 80 objects, serve log cleared (the two Milestone D records were saved to
+   `E0-serve_log_before.txt` first), `serving key: issued, expires in 24 h`.
+4. Cell runner `cells.sh <fg|bg|kill|doze> <n> [tag]`: restarts and unlocks the
+   emulator app for every attempt (`unlock_pin=<throwaway>,connect=drulz`), sets the
+   owner state first (Home intent; Home then `am kill` until `pidof` prints nothing,
+   `am force-stop` as a recorded fallback that was never needed; `dumpsys deviceidle
+   get deep` must print `IDLE`, re-forced otherwise), streams `logcat -s
+   PrivateVault:I` from both devices for the whole cell, joins the viewer's `connect:
+   result` and the owner's `serve: sid=` lines by `sid`, waits 8 s after each attempt
+   (the shortest distance between two wake calls was about 24 s; the limit is 10 s),
+   stops after 5 failures in a row, pulls `serve_log.txt` at the end and prints
+   `e-summary.py`. The first start of the foreground cell was aborted after its first
+   attempt by a counting bug in the script (a `grep -c` fallback printed a second
+   `0`); that attempt succeeded (`E-fg0-*.txt`, wake to channel open 4.2 s) and is not
+   counted. About 27 to 33 s per attempt; each cell took 9.5 to 11 minutes.
+5. Results (viewer times from `connect:` start; intervals in ms; success is channel
+   open and the 1 MB hash verified; 20 attempts each, none rate limited or skipped):
+
+   | Cell | ok | wake to service median / worst | service to channel | channel to payload | **wake to channel open** median / worst | wake to payload | FCM prio | fgs | sign (owner) | owner path: direct / relay |
+   |---|---|---|---|---|---|---|---|---|---|---|
+   | Foreground, unlocked | **20/20** | 2 457 / 3 310 | 1 351 / 1 985 | 1 274 / 5 836 | **3 885 / 4 654** | 5 234 / 9 855 | 1/1 all | started all, 20 to 39 ms | identity 17, serving 3 | 16 / 4 |
+   | Background (Home) | **20/20** | 2 086 / 2 730 | 1 420 / 1 671 | 1 283 / 1 956 | **3 491 / 4 006** | 4 861 / 5 889 | 1/1 all | started all, 24 to 52 ms | serving 20 | 13 / 7 |
+   | Process killed (`am kill`) | **20/20** | 3 148 / 4 195 | 1 486 / 1 963 | 1 618 / 6 094 | **4 702 / 5 752** | 6 481 / 10 762 | 1/1 all | started all, 19 to 49 ms | serving 20 | 15 / 5 |
+   | Doze forced | **20/20** | 2 143 / 2 656 | 1 368 / 1 924 | 1 635 / 2 606 | **3 552 / 4 171** | 5 074 / 6 249 | 1/1 all | started all, 27 to 51 ms | serving 20 | 14 / 6 |
+
+   Paths over the 80 attempts, owner side: `wifi:host/srflx udp` 57, `wifi:relay/srflx
+   udp relay-udp` 21, `relay-tcp` 1, `wifi:host/relay udp` 1; viewer side:
+   `wifi:srflx/host udp` 52, `wifi:srflx/relay udp` 27, unknown 1 (background attempt
+   18: the viewer's stats held no nominated pair when read; the owner recorded
+   `host/srflx`). So on this network, with mobile data off, a direct Wi-Fi path did form
+   in 57 of 80 attempts (the Milestone A trial never saw one with mobile data on); the
+   rest went through the local relay on the owner's side. Round trips 5 to 132 ms.
+   FCM message age (sent time to receipt) was -230 to +66 ms in the cells where the
+   process was alive (clock offset) and 238 to 494 ms in the killed cell, which is the
+   process start. Owner `outcome=ok` in all 80 (the viewer's `bye` arrived).
+   Failures: none. Nothing to investigate.
+6. Observations per cell. Foreground: the app's idle lock fired twice during the cell
+   (attempt 8 shows `LockActivity` in front; attempts 7, 8 and 20 were signed with
+   the serving key), the developer re-entered the PIN once; the cell is therefore 17
+   attempts unlocked and 3 locked with the app still in front. Background: the
+   launcher was in front and the process (pid 7509) stayed alive across all 20
+   attempts; MIUI did not end it. Killed: `am kill` ended the process on the first try
+   every time; every wake cold-started it (Firebase init, session file, serving key)
+   and the service still started within 50 ms of receipt; attempt 18 ran with the
+   screen off (the 10 minute timeout had just fired) and succeeded. Doze: `get deep`
+   read `IDLE` before all 20 attempts without re-forcing, screen off, USB connected
+   (as the design records), `unforce` afterwards; the process (pid 20266) stayed alive.
+7. Design change recorded (Section 8.2): the `code` and `detail` fields of the `wake`
+   502 body are for the R&D builds and go back to the status code only before release.
+8. Wrap-up: relay (`pv-turn.exe`), emulator and Gradle daemons stopped (`gradlew
+   --stop`: none running; the one java process left is VS Code's Gradle extension
+   server, not started here). A scan of every `E-*` text, tsv and out file found no
+   address, email or token. The phone is left with the screen off, Doze unforced, the
+   app process alive and locked, the serving key present. `git status`: only the two
+   docs changed; nothing committed.
