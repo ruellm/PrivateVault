@@ -439,3 +439,53 @@ providers, the item header, or the capture and viewer paths. Design:
 - Fingerprints are compared by eye; a user who skips the comparison trusts the server.
 - Supabase's rate limits, logging and retention are the provider's, not the app's.
 
+## 14. Phase 5B additions: signaling, relay, push wake-up (approved 2026-12-30 at the Milestone B checkpoint, measured at Milestone E on the Xiaomi and the emulator 2026-12-30 and 2026-12-31)
+
+What Stage 5B claims, and only this: **two signed-in users can be connected by one
+WebRTC data channel whose signaling is signed by their identity keys and authorized to
+the pair; the signaling server, the relay and the push service carry opaque or signed
+data and never the payload in clear; the test payload is random bytes.** No claim about
+media (none moves in 5B), about the servers' own security, or about Google's. Design:
+`docs/PHASE5B_DESIGN.md`, Section 15 of which lists the same threats.
+
+### 14.1 New assets
+
+| Asset | Where it lives | Lifetime |
+|---|---|---|
+| FCM registration token | the `devices` row (the token column has no client grant; read by the `wake` function only through `wake_claim`); Firebase's own storage in the app | until sign-out, erase, or FCM reports it unregistered |
+| TURN credentials (one hour, derived from a function secret) | memory of the session; never written | one session |
+| Serving key and its certificate (debug build only) | `files/debug/serving_key.bin` AES-GCM under the Keystore alias `pv_debug_serving`; the certificate beside it in clear (public) | 24 hours or `serve_key_clear` |
+| Session id, per-sender counters | memory | one session |
+| The payload | random bytes in memory on both sides | one session |
+
+### 14.2 Threats and the Stage 5B position
+
+| # | Threat | Position |
+|---|---|---|
+| T70 | The signaling server alters an offer, answer or candidate | every message is signed over its fields and body; the SDP, and so the DTLS fingerprint, is inside the signed bytes; an altered message is dropped and ends the session (T2 `SignedMessageTest`) |
+| T71 | The signaling server or another member reads the signaling | the server sees both user ids, times, the SDP (data channel only), candidate addresses and DTLS fingerprints; the payload never passes through it |
+| T72 | A third user joins the pair's channel | `realtime.messages` policies admit only the two ids named in the topic, broadcast only (T2 `SignalingAuthTest`); a message from anyone else fails the `from` and signature checks |
+| T73 | Replay of a captured message or session | `sid`, strictly increasing `n` and a 60 s `ts` window (T2); a replayed offer carries a DTLS fingerprint no running peer holds |
+| T74 | The relay reads or alters the data | TURN carries DTLS-protected SCTP; the relay sees both peers' addresses, volumes and timing; keys never leave the peers; in R&D the relay is a Pion TURN server on the developer's PC, later the developer's coturn server |
+| T75 | TURN credential abuse | any signed-in user can fetch one-hour credentials and relay arbitrary traffic through the developer's server; bounded by the TTL, the JWT requirement and the server's quotas; a per-share grant is 5C |
+| T76 | Push service knowledge | Google sees that the owner's device received a message carrying the viewer's user id and a session id; not the handle, the outcome or the payload |
+| T77 | Unsolicited wakes | `wake` needs a valid session and allows one per caller and target per 10 s (T2 `ServerFunctionTest`); a stranger with the target's id can still wake the device six times a minute; in 5C a share is required too |
+| T78 | Forged `owner_locked` status | an unsigned status ends the viewer's wait early; the pair's other member or the signaling server can forge it; a denial of one attempt, never a wrong connection |
+| T79 | Serving key exposure (debug build) | the file is useless without the Keystore key; on a rooted device the serving key signs signaling for up to 24 h; it cannot open the vault or read any object |
+| T80 | The second exported component | `FirebaseInstanceIdReceiver` accepts intents only from holders of `com.google.android.c2dm.permission.SEND`; the app's handler validates `type`, `viewer`, `owner` and `sid`, drops a message for another account, and needs a session |
+| T81 | Network code reaching the vault | the connection layer holds no `Vault` reference; it calls `IdentityKeys.sign` or the serving key and reads a random buffer (grep at Milestone E: `Vault` is not referenced from `Signaling.kt`, `PeerSession.kt`, `Sessions.kt`, `Serving.kt`, `DeviceRegistry.kt`) |
+| T82 | The relay address as a target | the TURN URLs carry the relay host; anyone signed in learns it; the address appears in no log, document or report of this repository |
+| T83 | An expired access token at the join | measured at Milestone E: the first wake after a 14 hour pause failed because the join reused the stale session; fixed so every join refreshes first; a refused refresh ends the session and signs the user out as in 5A |
+
+### 14.3 Residual risks
+
+- Candidate addresses and timing are visible to Supabase and, on relayed paths, to
+  the relay server; the owner's phone is reachable by anyone who knows the user id,
+  within the rate limit.
+- FCM priority is Google's decision and is logged, not controlled; a downgrade means a
+  late wake in Doze (not seen in the 156 wakes that reached the phone in Milestone E, all delivered at high priority).
+- The libwebrtc build is a third party's packaging of a BSD project and is trusted as
+  such.
+- The wake `502` body carries FCM's error sentence in the R&D builds; it goes back to a
+  status code before release (design Section 8.2).
+

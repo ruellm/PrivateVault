@@ -3,22 +3,27 @@
 Working log for Claude Code sessions. Updated after each milestone. Newest state first.
 Brief: `docs/PHASE5B_BRIEF.md` (supplied by the developer).
 
-## Current state (2026-12-30, evening)
+## Current state (2026-12-31, evening)
 
-Milestone E in progress: the first group of Section 6 cells is measured (log below):
-foreground unlocked, background (Home), process killed with `am kill`, and forced
-Doze, 20 attempts each, phone on Wi-Fi with mobile data off, local relay. **80 of 80
-attempts succeeded**; the median wake to channel open is 3.5 to 4.7 s per cell, the
-worst 5.8 s; every wake was delivered at high priority and every foreground service
-started. Not run yet: screen-off (USB unplugged), the two swiped cells, the mobile-data
-and relay-forced cells (hosted relay from 2027-01-04), the one-hour idle battery
-observation, the `POST_NOTIFICATIONS` denied case, the benchmark repeats, `leak_scan`,
-`serve_key_clear`, and the test report. The phone holds the debug 0.10.0 with a serving
-key issued at 20:14 (expires after 24 h) and 81 records in `serve_log.txt`; MIUI
-settings untouched. Relay, emulator and Gradle daemons stopped. New helper scripts
-(not committed, `build/p5b/`): `e-turn-check.py`, `cells.sh <fg|bg|kill|doze> <n>
-[tag]`, `e-summary.py <tag>`; results `E-<cell>.tsv`, `.out`, `-emu.txt`, `-phone.txt`,
-`-serve_log.txt`.
+Milestone E is measured and reported (`docs/PHASE5B_TEST_REPORT.md`). First group
+(2026-12-30): foreground, background, process killed, forced Doze, **80 of 80**. Second
+group (2026-12-31, log below): swiped from recents with MIUI defaults **5 of 5**, with
+Autostart on 2 of 3 (stopped by the developer), notification permission denied **5 of
+5**, screen off and unplugged for up to 2.5 hours **19 of 20** (the miss was a refused
+Realtime join on the viewer, no wake sent), idle hour "(nothing executed)" and 0
+sockets, benchmark build background **20 of 20 `owner_locked`** and foreground
+unlocked **19 of 20** (the miss is the lock race, design Section 14, a 5C fix). Leak
+scans 0 findings on both devices, serving key cleared, T2 119 tests with 1 timing
+failure in the audio permission test (investigated, class rerun 3 of 3), lint 0
+errors. Verdict: go on Wi-Fi, mobile data not tested, not a full go. Deferred to launch
+preparation (developer, 2026-12-31): both mobile-data cells, the 5 MB samples, the
+hosted relay. One code change: every Realtime join runs inside
+`AccountManager.withSession` (D-073, `Sessions.kt`). Devices: phone debug 0.10.0 with
+the vault kept, serving key absent, MIUI Autostart off, notifications granted, mobile
+data off; emulator reinstalled by T2 with a fresh vault, signed out. Relay, emulator and
+Gradle daemons stopped. Helper scripts and results under `build/p5b/` (not committed):
+`cells.sh`, `e-summary.py`, `e-turn-check.py`, `notif-denied.sh`, `idle.sh`,
+`t2-only.sh`, `E-*` files.
 
 Milestone D done (2026-12-30, log below): the Stage 5B Android code is in (signaling
 client, signed messages, peer session, wake receiver, serving service, device
@@ -425,6 +430,142 @@ actions> <log>`. Logs under `build/p5b/`. Every Gradle call sets
     device logs found no address, key, token or email. Nothing committed. T2 was last
     run in full before item 8; the changes since are the wake detail fields, the data
     key rename and the `unlocked` entry, exercised by item 9 and by lint.
+
+## Milestone E log (2026-12-31, second group)
+
+Plan change (developer, 2026-12-31): development stays local until launch
+preparation; the two mobile-data cells, the 5 MB throughput samples and the hosted
+relay are deferred to then and recorded as "deferred, not run".
+
+1. `git status` clean on `main` at `6989314` (first group committed). The adb server
+   had stopped overnight and the phone was not enumerated by Windows at all until the
+   developer re-seated the cable (about 25 minutes). The PC's Wi-Fi address had changed
+   overnight (same /24): `e-turn-check.py` reported the deployed `TURN_HOST` as a stale
+   address and the allocation failed; the developer set the secret to the new address
+   and the check passed (host equals the Wi-Fi address, allocation ok, relay port
+   49208). Mobile data was on again and was turned off by the developer. Serving key
+   reissued at 10:11 (`E3-key-phone.txt`), the 81 first-group records saved to
+   `E0b-serve_log_before.txt` and the log cleared. The benchmark APK from Milestone D
+   predated the item 8 fixes and was rebuilt (`build-e-benchmark.log`, 2 m 4 s).
+2. **Defect found and fixed.** The first swiped attempt (`E-swipe-prefix.tsv`,
+   10:14) failed `unreachable` on the viewer while the owner's log read
+   `fgs=started ... outcome=join_unauthorized`: the wake arrived and cold-started the
+   process, the service started, the lookup refreshed the expired access token (the
+   phone had been idle 14 hours), but the Realtime join sent the session object
+   captured at the start of the run, so the server refused the old token. Design
+   Section 5.1 intended the join to refresh first. Fix in `Sessions.kt`: all six join
+   and rejoin sites run inside `AccountManager.withSession`, and an `AccountException`
+   from the refresh ends the session as `unauthorized` (viewer) or
+   `join_unauthorized` (owner). Debug and benchmark rebuilt (`build-e-fix.log`),
+   debug installed on both devices (vault and serving key kept). The first group never
+   met this because the phone was in use all evening; the first wake after a long
+   pause is exactly the product case. Design Section 5.1 records it.
+3. Swiped from recents, MIUI defaults (`E-swipe-default.tsv`; the developer opened
+   the app and swiped it away before each attempt; the runner fires when the process
+   is gone, `WAIT_SWIPE=1`): **5 of 5 ok**, process gone before every wake, cold start
+   every time (age 311 to 639 ms), foreground service started in 22 to 33 ms, wake to
+   channel open median 5 138 ms, worst 5 604 ms, owner path `wifi:host/srflx` 5 of 5.
+   The brief expected failures here; on this MIUI 14 the swipe stops the process but
+   does not block the high-priority push. The emulator now labels its own network
+   `cellular` in the viewer path (an emulator label; same PC network as yesterday).
+4. Swiped, Autostart on (`E-swipe-autostart.tsv`): the MIUI 14 app page has no
+   Autostart entry; the list is `AutoStartManagementActivity` of the Security app,
+   opened from adb for the developer, who switched PrivateVault on and off again
+   afterwards. **3 attempts run, 2 ok** (wake to channel open 5 056 and 4 669 ms),
+   then stopped at the developer's request (the per-attempt swipe is the one step
+   that cannot be scripted; no setting at all, as attempt 3 shows, is needed on this
+   phone). Attempt 2 `unreachable` with no delivery line on the phone at all: the wake
+   was sent a few seconds after the swipe that stopped the process and never reached
+   the app; the next wake 25 s later did. The first lost wake in 88 attempts.
+   Reported as 2 of 3, not as a 5-attempt cell.
+5. Notifications denied (`notif-denied.sh`, `E-notif-denied.tsv`): `pm revoke
+   POST_NOTIFICATIONS` (which ends the process), Home, 5 background attempts, `pm
+   grant`: **5 of 5 ok**, wake to channel open median 3 578 ms, worst 4 020 ms,
+   foreground service started 24 to 29 ms after receipt in all 5, no notification
+   record for the app afterwards, permission confirmed granted again.
+6. Screen off, unplugged: battery 100 %, launcher in front, app locked (serving key),
+   developer pressed power and unplugged at 10:47; `SCHEDULE=600:300 cells.sh
+   screenoff 20` started 10:47:19. **The first run measured nothing**
+   (`E-screenoff-emunet.*`): the emulator had lost its network at about 10:59 (its
+   virtual Wi-Fi stopped validating and a cellular agent appeared; `ping` reported
+   "Network is unreachable"), so every viewer attempt failed the handle lookup with
+   `UnknownHostException` before any wake was sent, the runner saw no result line and
+   timed out at 200 s five times, and stopped. No wake reached the phone, whose state
+   was untouched. The PC's network and the TURN check were fine. Emulator restarted
+   (`emu kill`, `emu-start-window.sh`, 40 s), server reachable again
+   (`account_status`), the runner now ends an attempt on the action's `FAIL` line too
+   (`outcome=viewer_exception_<class>`), and the cell was restarted at 11:42 with
+   `SCHEDULE=0:300` (the phone had then been off and unplugged for 55 minutes, past the
+   design's 10): attempt 1 ok, wake to channel open 5 452 ms.
+   Result (`E-screenoff.*`, 11:42 to 13:17, phone screen off and unplugged throughout):
+   **19 ok of 20**, wake to channel open median 4 457 ms, worst 5 757 ms; wake to
+   payload median 5 170 ms, worst 11 490 ms. Attempt 18 (13:07) failed on the viewer:
+   the Realtime join was refused (`connect: join NotAllowed`), so no wake was sent and
+   the phone has no record of it; the next attempt five minutes later was ok. The
+   viewer logs the kind only, not the server reason word (finding, below). Developer
+   plugged the cable in at 13:29; battery 95 % (100 % at 10:47, 2 h 42 min unplugged,
+   20 wakes), screen Dozing, app process not running. `serve_log.txt` pulled
+   (`E-screenoff-serve_log.txt`, 32 records in all); all 19 ok attempts matched by sid:
+   priority 1/1 for all 19, receipt to service start median 36 ms, worst 58 ms, signed
+   with the serving key 19 of 19, owner path direct 15, relayed 4 (`prflx/srflx relay`).
+7. Idle battery (part 4): `idle.sh start` at 13:30:57 with the cable in: battery 95 %,
+   screen Dozing, app process not running, 0 socket rows for the app uid,
+   `batterystats --reset`. Developer unplugged at 13:34:54; one hour, no attempts.
+   Developer plugged in at 14:47; `idle.sh end` 14:47:38: battery 92 % (95 at the
+   unplug), app process not running, 0 socket rows. `dumpsys batterystats --charged
+   com.privatevault.app` (`E-idle-end-app.txt`): the app's uid section reads "(nothing
+   executed)" for the 1 h 13 min on battery. The phone itself was not idle: screen on
+   17 min 48 s in two stretches, with the MIUI video player, Reddit and Facebook in the
+   per-uid list, so the whole-phone drop (145 mAh) says nothing about the app. The
+   app-level reading is the result.
+8. Benchmark build (part 5): `app-benchmark.apk` (10:16, with the D-073 fix) installed
+   over the debug build with `install -r` at 14:48 (vault kept, no serving key, flags
+   without DEBUGGABLE). Background cell `EXPECT=owner_locked cells.sh bg 20
+   E-bench-bg` 14:49 to 14:56, phone screen off (Dozing, USB connected): **20 of 20
+   `owner_locked`**, wake to service median 1 522 ms, worst 2 860 ms; owner session
+   total median 1 413 ms; priority 1/1 all 20; service started 30 to 48 ms after
+   receipt; the unsigned status message was the only message each time.
+   Foreground cell: developer unlocked at 14:59 (`cells.sh fg 20 E-bench-fg`, 15:00):
+   **stopped by the 5 in a row rule at attempt 16**: 11 ok of 16, median wake to
+   channel open 3 338 ms, worst 3 866 ms, signed with the identity key, owner path
+   direct 10, relayed 1. Attempt 12 (15:04:59): the wake arrived with the vault open,
+   the identity signer was chosen, and 0.5 s later the app's 5 minute idle lock fired
+   (`lock: locking (idle)`; the unlock was at 14:59:40 and the developer's touch came
+   after). The session joined at 15:05:00 and the first signed message (`ready`) threw
+   `IllegalStateException` ("vault not open") out of `ServeSession.run`; the service
+   thread logged `serve: IllegalStateException`, no result line was written, the
+   channel was not left, and the viewer waited to its limit (`unreachable`). Attempts
+   13 to 16 then ran with `LockActivity` in front and ended `owner_locked` as the
+   benchmark build has no serving key. Recorded in the design (Section 14 row) as a
+   5C fix; not changed in 5B. The 4 locked attempts are not foreground attempts; 8 more
+   run after a fresh unlock to make 20 unlocked attempts.
+   Second unlock 15:11; `APPEND=1 cells.sh fg 8 E-bench-fg` 15:11 to 15:14: 8 of 8 ok.
+   Foreground total: 20 unlocked attempts, **19 ok**, median wake to channel open
+   3 338 ms, worst 3 866 ms (`E-bench-fg.tsv` holds 24 rows; the 4 `LockActivity`
+   rows are listed, not counted). Attempt 18's owner line reads `ok_channel_closed`
+   (the viewer closed first); the viewer's result was ok.
+9. Part 6. Debug build reinstalled on the phone 15:15 (`install -r`, flags
+   DEBUGGABLE, vault and serving key kept). Emulator `leak_scan` (`E-leak-emu`): 0
+   findings, 12 files, 0 MediaStore rows. Full T2 started 15:15 (`t2-only.sh e`,
+   `t2-e.log`, `t2-e-results.xml`). Developer unlocked the phone app at 15:18;
+   `leak_scan,serve_key_clear,serve_status` (`E-leak-phone-phone.txt`): 0 findings, 98
+   files, 0 MediaStore rows, 80 objects; serving key cleared, then absent; 32 serve
+   records. T2: **119 tests, 1 failure, 0 errors, 1 skipped**, 802 s. The failure is
+   `AudioCaptureTest.mutedDeniedAndOldClipsPlaySilent`, `expected:<[on]> but
+   was:<[error]>` at the recording after the microphone permission is granted back.
+   Emulator logcat: `audio started` 1.5 s after the recording's clock start, the first
+   `AudioRecord` read 1.1 s after that, and the recorder's 2 s wait for the encoder's
+   audio format expired (`audio format not ready, recording without audio`) about 100
+   ms before the format arrived; the next recording 4 s later had its format in 230
+   ms. Same timing case as Stage 3F runs d1, d2, d17 and d19 (`build/p3f`); no audio
+   code changed in 5B. The class was rerun once after the cause was read (item 10).
+10. `AudioCaptureTest` rerun alone after the cause was read (`t2-e-audio-rerun.log`,
+    `-results.xml`): **3 of 3 pass**, 148 s. `lintDebug` (`lint-e.log`): the analysis
+    tasks reran over the changed `Sessions.kt`, the report task was up to date, so the
+    result is unchanged from Milestone D: **0 errors, 86 warnings**.
+11. Wrap-up: test report written (`docs/PHASE5B_TEST_REPORT.md`), roadmap header and 5B
+    row updated, relay, emulator and Gradle daemons stopped, working tree scanned for
+    addresses, emails and tokens (none). Nothing committed.
 
 ## Milestone E log (2026-12-30, first group of cells)
 

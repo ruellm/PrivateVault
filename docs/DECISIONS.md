@@ -948,3 +948,180 @@ accounts; refused by the developer); the switch off with users created by hand (
 self-service Google sign-in, which is the product); an HTTP hook (needs a hosted
 endpoint and a secret; the Postgres function needs neither).
 
+## D-060 WebRTC through `stream-webrtc-android` 1.3.10, data channel only (2026-12-30, Phase 5B checkpoint, CP-1)
+
+Choice: the prebuilt libwebrtc packaging `io.getstream:stream-webrtc-android` 1.3.10
+(Apache 2.0 over BSD libwebrtc, 16 KB aligned native libraries), used for
+`PeerConnectionFactory`, `PeerConnection`, `DataChannel`, ICE candidates, session
+descriptions and `getStats` only: no audio or video track, no camera or microphone
+module, no EGL. One ordered reliable data channel per session. The universal APK
+grows by about 28 MB (two ABIs, native code stored uncompressed); per-ABI delivery is
+a Phase 6 item.
+
+Alternatives: building libwebrtc from source (hours per build and a toolchain of its
+own); a non-WebRTC transport (no NAT traversal, no DTLS, more own code).
+
+## D-061 Signaling over Supabase Realtime Broadcast through an own Phoenix client on an OkHttp WebSocket (2026-12-30, CP-2)
+
+Choice: a private Realtime channel per pair, joined with the user's access token;
+`RealtimeSignalingService` speaks the Phoenix protocol itself (join, heartbeat,
+broadcast send with ack, leave) over OkHttp 5.4.0, the one class that imports OkHttp.
+No HTTP call goes through OkHttp; `HttpsURLConnection` stays for the account layer.
+OkHttp 5.5.x needs compileSdk 37, which AGP 8.9.3 does not offer, so 5.4.0.
+
+Alternatives: supabase-kt (rejected in 5A, D-052); a separate signaling server (one
+more host); the Java `HttpClient` WebSocket (API 30, above minSdk 28).
+
+## D-062 Pair topic `pair:<smaller id>:<larger id>` with two-member policies on `realtime.messages` (2026-12-30, CP-2)
+
+Choice: both sides compute the topic from the two user ids; the `select` and `insert`
+policies on `realtime.messages` admit `authenticated` callers whose `auth.uid()` is in
+slot 2 or 3 of the topic, for the broadcast extension only; "Allow public access" is
+off, so every channel is private. Anyone can name a topic with another user's id, but
+can only talk to a peer who joined it, and every message is verified against the
+sender's profile key. In 5C the policy narrows to pairs with a share.
+
+Alternatives: random topics exchanged out of band (needs a channel to exchange them);
+a server-issued channel token per session (one more function and round trip).
+
+## D-063 Signed signaling messages (2026-12-30, CP-3; checkpoint change 1)
+
+Choice: every message carries `v`, `from`, `to`, `sid`, a per-sender counter `n`, `ts`,
+`type`, a JSON text `body` and an Ed25519 signature over the newline-joined fields
+(`pv-sig-1`), made with the identity key through the core's `pv_identity_sign`. The
+receiver drops and ends the session on a wrong `to`, a wrong `from`, a `ts` more than
+60 s off, a repeated or lower `n` on anything but `ice`, or a bad signature; it ignores
+messages of another `sid` and `ice` with an old counter without ending the session.
+The one unsigned message is `status owner_locked`. The SDP, and so the DTLS
+fingerprint, is inside the signed bytes.
+
+Alternatives: trusting the signaling server (it could replace fingerprints); a full
+handshake protocol on top (more cryptography than the brief allows).
+
+## D-064 `turn-credentials` function; STUN always, TURN from the developer's own relay with `use-auth-secret` credentials (2026-12-30, CP-4; amended 2026-12-30 from Cloudflare TURN)
+
+Choice: an Edge Function validates the user's bearer against `/auth/v1/user`, then
+derives coturn REST credentials (`username = "<expiry>:<user id>"`, `credential =
+base64(HMAC-SHA1(secret, username))`, 3600 s) from the function secrets `TURN_HOST`
+and `TURN_SHARED_SECRET`; answers STUN first (`stun.cloudflare.com:3478`) and one TURN
+entry with udp and tcp on 3478; 503 `not_configured` when a secret is missing, which
+the app reads as "direct only". For R&D the relay is a Pion TURN server on the PC with
+the same credential scheme; the developer's coturn server takes over when its ports
+open (deferred with the mobile-data cells to launch preparation). Neither the relay
+address nor the secret appears in the repository, the logs or the reports.
+
+Alternatives: Cloudflare Realtime TURN (billed per GB, the original P5B-2); static TURN
+credentials in the app (anyone with the APK relays for free).
+
+## D-065 `devices` table, `wake` function, `profile_by_id` (2026-12-30, CP-4; checkpoint changes 5 to 8)
+
+Choice: one `devices` row per user with the FCM token in a column no client can read;
+clients write it only through `register_device`, which also takes the token away from
+any other user's row. The `wake` function validates the bearer, calls `wake_claim`
+(service role only) for the rate limit and the target's token in one round trip, sends
+a high-priority data-only FCM message (`type`, `viewer`, `owner`, `sid`; `from` is
+reserved by FCM), deletes the row only on `UNREGISTERED`, and answers 502 with FCM's
+status and sentence otherwise (the sentence goes back to a status code before release).
+`profile_by_id` lets the owner fetch the viewer's public key by id.
+
+Alternatives: the token readable by its owner (the app never needs it back); the rate
+limit in the function's memory (lost on every cold start of the function).
+
+## D-066 Firebase from `BuildConfig` values without the google-services plugin; `POST_NOTIFICATIONS` requested at sign-in (2026-12-30, CP-5)
+
+Choice: `firebase-messaging` 26.0.3 alone; `PvApp` builds `FirebaseOptions` from four
+`BuildConfig` values out of `secrets.properties` and calls `initializeApp` itself;
+`FirebaseInitProvider` is removed by a merge rule (it reads resources the plugin would
+generate); no `google-services.json` in the repository. `POST_NOTIFICATIONS` is asked
+once at sign-in so the foreground service notification can show, which keeps FCM's
+priority heuristic satisfied.
+
+Alternatives: the google-services plugin and a committed `google-services.json` (ties
+the identifiers to the repository); the Firebase BoM with analytics (not wanted).
+
+## D-067 Foreground service type `dataSync` with an inline fallback (2026-12-30, CP-6)
+
+Choice: `ServeService` declares `foregroundServiceType="dataSync"` and starts from the
+FCM handler under the high-priority message exemption; when the start is refused
+(`ForegroundServiceStartNotAllowedException`, the downgraded-message case) the session
+runs inline on the handler's worker and the result says `fgs=refused`. `shortService`
+ends after about 3 minutes and cannot be extended from the background, which rules it
+out for the video sessions of 5D; `remoteMessaging` is documented for text messaging
+between devices. The 6 hours per 24 h cap of `dataSync` on Android 15 is handled by
+`onTimeout` and revisited in Phase 6.
+
+Alternatives: as named; a battery-optimization exemption (not asked for).
+
+## D-068 Serving key certified by the identity key, issued by the debug build only (2026-12-30, CP-7)
+
+Choice: `serve_key_issue` (debug, vault unlocked) generates an Ed25519 pair with the
+core's `pv_identity_keypair`, signs a certificate (`pv-cert-1`, owner id, public key,
+issued, expires 24 h) with the identity key, and stores the secret key under a
+Keystore AES-GCM key outside the vault. `ServeService` signs with it while the vault
+is locked, attaching `cert`; every build's verifier accepts a message signed by a
+certified key whose certificate verifies under the profile key. The benchmark and
+release builds can issue nothing. This is the seam for the 5C options (b) and (c2).
+
+Alternatives: loading the identity key while locked (needs the PIN); a copy of the
+identity key under Keystore (exposes the long-term key).
+
+## D-069 Version 0.10.0; `ACCESS_NETWORK_STATE` and `WAKE_LOCK` stay; one partial wake lock per session (2026-12-30, CP-10; checkpoint change 3)
+
+Choice: the merge rules of Stage 3D that removed `ACCESS_NETWORK_STATE` and
+`WAKE_LOCK` are dropped (WebRTC and FCM declare and use both); `ServeService` holds one
+partial wake lock, tag `PrivateVault:serve`, 90 s timeout, released on every exit; the
+inline fallback holds the same lock for 30 s. No other component holds a wake lock.
+
+Alternatives: no wake lock (the session depends on the service's own CPU time in Doze;
+not measured because the lock was approved first).
+
+## D-070 Every measured attempt records its path; the criterion is wake to channel open with a 1 MB payload (2026-12-30, CP-11; checkpoint changes 10 to 15)
+
+Choice: the Milestone A trial showed that the phone and the emulator never form a
+direct Wi-Fi pair with mobile data on, and that the direct path that does form runs
+over LTE at 1 to 2 Mbit/s, so the cells run with mobile data off, through the local
+relay when needed, and record the candidate types and network type of every attempt;
+success is channel open plus a verified 1 MB hash; the 10 s median is wake to channel
+open; throughput comes from 5 MB attempts (deferred with the mobile-data cells).
+
+Alternatives: a firewall change on the PC for the Wi-Fi path (declined at the
+checkpoint); the brief's 5 MB payload as the criterion (dominated by the path, not by
+the wake).
+
+## D-071 Both functions validate the bearer themselves; "Verify JWT" off; new key variables first (2026-12-30, Milestone B, checkpoint change 9)
+
+Choice: `turn-credentials` and `wake` call `GET /auth/v1/user` with the caller's bearer
+and the publishable key, and run with the gateway's "Verify JWT" off, since the gateway
+parses the bearer as a legacy JWT and the Supabase migration page says functions used
+with the new keys need it off; a gateway 401 also leaves no function log. The
+functions read `SUPABASE_PUBLISHABLE_KEYS` and `SUPABASE_SECRET_KEYS` (`default`) and
+fall back to the legacy names; the project provides the new ones (Milestone C).
+
+Alternatives: "Verify JWT" on (breaks with the new keys); trusting the bearer's claims
+without a call (an unsigned check).
+
+## D-072 Clients write `devices` only through `register_device`; `wake` reaches the database only through `wake_claim` and `device_drop` (2026-12-30, checkpoint changes 5, 7 and 8)
+
+Choice: no client insert or update on `devices`; select of the own row shows `user_id`
+and `updated_at` only; delete of the own row for sign-out, asked without a
+representation (the token column has no grant, so asking for the row back fails).
+`wake_claim` and `device_drop` are `security definer`, executable by `service_role`
+alone; the `wakes` table has no client grants.
+
+Alternatives: own-row insert and update policies (a client could register any token
+string, and a device that changed accounts would leave a stale row).
+
+## D-073 Joins and rejoins run inside `AccountManager.withSession` (2026-12-31, Milestone E)
+
+Choice: the six Realtime join sites of `ConnectSession` and `ServeSession` take the
+session from `withSession`, which refreshes a token within 60 s of expiry, instead of
+the session object captured at the start of the run. A refresh refused by the server
+ends the session as `unauthorized` or `join_unauthorized`.
+
+Why: the first wake after a 14 hour pause failed with `join_unauthorized` (Milestone E,
+2026-12-31): the lookup had refreshed the expired token but the join sent the old one.
+The first group of cells never met this because the phone was in use all evening.
+
+Alternatives: sending the Realtime `access_token` refresh event after the join (the
+join itself still has to carry a valid token).
+

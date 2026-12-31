@@ -229,8 +229,11 @@ interface SignalingListener {
 `RealtimeSignalingService` is the one class that imports OkHttp. A join reply other than
 `ok` is `SignalingException(kind)` with kinds `NotAllowed` (policy refused),
 `Unauthorized` (token refused), `Offline`, `Protocol`. Sessions last well under the
-token lifetime, so the `access_token` refresh event is not sent; a join with a token
-within 60 s of expiry refreshes first through `AccountManager.withSession`. One
+token lifetime, so the `access_token` refresh event is not sent; every join and rejoin
+runs inside `AccountManager.withSession`, so a token within 60 s of expiry is refreshed
+first (Milestone E found the first wake after an overnight pause failing with
+`join_unauthorized`: the join sent the session captured at the start of the run while
+only the HTTP calls refreshed; fixed 2026-12-31). One
 connection per session; it is closed with the session. A dropped socket before the data
 channel is open: the side that lost it rejoins once (new WebSocket, same topic, same
 counters) within the session's 20 s limit, logged as `signaling: rejoined after <ms>`;
@@ -728,6 +731,7 @@ inform the verdict but have no threshold of their own.
 | Realtime join refused | `not_allowed` | T2 with user A on `pair:<B>:<random>` |
 | Wake rate limit | 429 within 10 s; the viewer reports `rate_limited` and the attempt is not counted | T2 |
 | Lock on either side during a session | the viewer's lock closes `MainActivity` and ends the session; the owner's lock stops the service when the session is signed by the identity key | T2 (owner side through `LockController`), T3 |
+| Owner's lock in the window between the wake and the first signed message (seen once, Milestone E benchmark foreground attempt 12) | the identity signer throws `IllegalStateException` inside `ServeSession.run`, caught by the service thread, no result line, no `leave()`, the viewer waits to its 20 s limit (`unreachable`). Intended: the session ends `vault_locked` with a result line and sends the unsigned `status owner_locked` so the viewer fails fast. To fix in 5C: check the cancel event before every signed send, catch the signer's exception in `run` and finish `vault_locked` | T3 benchmark repeat (the race is not provokable on demand) |
 | Vault locked on the owner side, no serving key | `status owner_locked`, unsigned; viewer reports `sign=owner_locked` | T3 benchmark repeat |
 | Downgraded FCM priority | logged; foreground start refused; inline fallback; `fgs=refused` | T3 (when it happens; not provokable) |
 | Payload hash mismatch | `hash_mismatch`, session ended | T2 loopback with a flipped byte |

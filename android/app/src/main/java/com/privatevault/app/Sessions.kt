@@ -126,11 +126,15 @@ class ConnectSession(
         }
         if (forceRelay && turn == "none") return finish("no_turn")
 
+        // The join carries the access token: refresh it first when it is near expiry.
         channel = try {
-            app.signaling.join(session, topic, events)
+            app.accounts.withSession { app.signaling.join(it, topic, events) }
         } catch (e: SignalingException) {
             say("connect: join ${e.kind}")
             return finish(when (e.kind) { SignalingException.Kind.NotAllowed -> "not_allowed"; SignalingException.Kind.Unauthorized -> "unauthorized"; else -> "offline" })
+        } catch (e: AccountException) {
+            say("connect: join ${e.kind}")
+            return finish("unauthorized")
         }
         say("connect: joined at ${ms()} ms")
 
@@ -159,7 +163,7 @@ class ConnectSession(
                 is Ev.Closed -> {
                     if (rejoined) return finish("offline")
                     rejoined = true
-                    channel = try { app.signaling.join(session, topic, events) } catch (e: SignalingException) { return finish("offline") }
+                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
                     say("signaling: rejoined after ${ms()} ms")
                 }
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
@@ -191,7 +195,7 @@ class ConnectSession(
                 is Ev.Closed -> {
                     if (rejoined) return finish("offline")
                     rejoined = true
-                    channel = try { app.signaling.join(session, topic, events) } catch (e: SignalingException) { return finish("offline") }
+                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
                     say("signaling: rejoined after ${ms()} ms")
                 }
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
@@ -297,10 +301,13 @@ class ServeSession(private val app: PvApp, private val info: WakeInfo, private v
             return finish("lookup_failed")
         }
         channel = try {
-            app.signaling.join(session, topic, events)
+            app.accounts.withSession { app.signaling.join(it, topic, events) }
         } catch (e: SignalingException) {
             say("serve: join ${e.kind}")
             return finish("join_${e.kind.name.lowercase()}")
+        } catch (e: AccountException) {
+            say("serve: join ${e.kind}")
+            return finish("join_unauthorized")
         }
         say("serve: joined at ${ms()} ms")
         if (signer == null) {
@@ -337,7 +344,7 @@ class ServeSession(private val app: PvApp, private val info: WakeInfo, private v
                 is Ev.Closed -> {
                     if (rejoined) return finish("offline")
                     rejoined = true
-                    channel = try { app.signaling.join(session, topic, events) } catch (e: SignalingException) { return finish("offline") }
+                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
                     say("signaling: rejoined after ${ms()} ms")
                 }
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
@@ -378,7 +385,7 @@ class ServeSession(private val app: PvApp, private val info: WakeInfo, private v
                 is Ev.Closed -> {
                     if (rejoined) return finish("offline")
                     rejoined = true
-                    channel = try { app.signaling.join(session, topic, events) } catch (e: SignalingException) { return finish("offline") }
+                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
                     say("signaling: rejoined after ${ms()} ms")
                 }
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {

@@ -1,6 +1,6 @@
 # PrivateVault roadmap
 
-Condensed from `PROJECT_HANDOFF.md` Section 3. Phase 3 is complete with Stage 3F (audio); Phase 4 was tried and dropped (D-051); Phase 5 is active with Stage 5A.
+Condensed from `PROJECT_HANDOFF.md` Section 3. Phase 3 is complete with Stage 3F (audio); Phase 4 was tried and dropped (D-051); Phase 5 is active: Stage 5A is complete and Stage 5B is measured on Wi-Fi, with its mobile-data cells left for launch preparation.
 
 | Phase | Scope | Status |
 |---|---|---|
@@ -14,8 +14,8 @@ Condensed from `PROJECT_HANDOFF.md` Section 3. Phase 3 is complete with Stage 3F
 | 3F | Audio: `RECORD_AUDIO`, an AAC track in the segment writer and the index, A/V sync, playback volume (the remainder of the full-video plan of `docs/VIDEO_CAPTURE_FEASIBILITY.md` Section 6; the viewfinder, native buffering, and index rules landed in 3E; the recovery rule for orphan segments stays a Phase 6 item). Also: the compatibility gate on the phone, left open in Stage 3E (`docs/PHASE3E_TEST_REPORT.md` T3), is closed in Stage 3F: a debug readback action runs both readers (framework `MediaExtractor` and media3 `FragmentedMp4Extractor`) on the kept 3E clip (`9a9eba86...`) and on the 3F clips | Complete (`docs/PHASE3F_DESIGN.md`, `docs/PHASE3F_TEST_REPORT.md`); the 3E gate closed on the phone; Phase 3 complete |
 | 4 | Temporal interference experiment against external cameras; measured, not promised | Tried in Stage 4A and dropped 2026-10-22 (D-051): a 60 Hz panel leaves no pattern the camera sees and the viewer does not; the recipient watermark, overlay hiding, and capture detection move into 5C; the work is archived outside the repository |
 | 5 | Permission-based sharing between devices, streaming from the source device, revocation, local access log; strip EXIF (or rewrite a minimal header) before sharing, since captures carry make, model, and an embedded thumbnail inside the payload (Stage 3B finding). Model settled 2026-12: media never leaves the owner's phone except as a live encrypted stream to an authorized recipient; the server (Supabase) holds accounts, profiles, share records, and signaling, never media | Active |
-| 5A | Google sign-in through Supabase, a unique handle, a per-installation Ed25519 identity key stored in the vault, a profile with a server-written plan, user lookup by exact handle (`docs/PHASE5A_DESIGN.md`) | In progress: design approved 2026-12-29, Milestone C |
-| 5B | Connection: signaling over Supabase, WebRTC direct with a TURN fallback, push wake-up of the owner's phone | Not started |
+| 5A | Google sign-in through Supabase, a unique handle, a per-installation Ed25519 identity key stored in the vault, a profile with a server-written plan, user lookup by exact handle (`docs/PHASE5A_DESIGN.md`) | Complete (`docs/PHASE5A_TEST_REPORT.md`) |
+| 5B | Connection: signaling over Supabase Realtime with signed messages, WebRTC data channel direct with a TURN fallback, push wake-up of the owner's phone through a foreground service, reachability measured on the Xiaomi (`docs/PHASE5B_DESIGN.md`) | Measured on Wi-Fi (`docs/PHASE5B_TEST_REPORT.md`, 2026-12-31); the mobile-data cells, the 5 MB throughput samples and the hosted relay are deferred to launch preparation (development stays local until then) |
 | 5C | Photo sharing: share by handle, inbox, the owner's phone streams the photo, recipient viewer with watermark, view log, unshare, expiry; the free-plan sharing rule | Not started |
 | 5D | Video streaming by segment | Not started |
 | 5E | External share through the system share sheet with a burned-in watermark | Not started |

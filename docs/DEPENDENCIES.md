@@ -252,3 +252,46 @@ seven own activities with `LockActivity` the only export; four library activitie
 CameraX as before, `CredentialProviderMetadataHolder`); `USE_BIOMETRIC`,
 `USE_FINGERPRINT` and the exported `RevocationBoundService` removed by merge rules
 (D-057). The debug variant adds `ScriptActivity` (exported) and `VideoProbeActivity`.
+
+## Phase 5B (Milestone D, 2026-12-30)
+
+Added in every variant (`implementation`), for the data channel, the signaling socket
+and the push wake-up (`docs/PHASE5B_DESIGN.md` Sections 2.2, 4, 5, 9; D-060, D-061,
+D-066):
+
+| Library | Version | Pulls in (resolved on the release classpath) |
+|---|---|---|
+| `io.getstream:stream-webrtc-android` | 1.3.10 (2025-09-11, the newest release; Apache 2.0 packaging of BSD libwebrtc) | `kotlin-stdlib` 1.9.25 (raised by the project), `androidx.annotation` 1.9.1; native `libjingle_peerconnection_so.so` 11 541 096 bytes arm64-v8a and 12 819 952 bytes x86_64, 16 KB page aligned, stored uncompressed |
+| `com.squareup.okhttp3:okhttp` | 5.4.0 (2026-06-08; 5.5.x declares `minCompileSdk` 37, which AGP 8.9.3 does not support) | `okio` 3.17.0 (raise from 3.4.0), `kotlin-stdlib` 2.1.21 (raised by the project). WebSocket client only |
+| `com.google.firebase:firebase-messaging` | 26.0.3 (2026-12-09, BoM 35.3.0) | `firebase-common` 23.0.0, `firebase-components` 20.0.0 (raise from 19.0.0), `firebase-datatransport` 21.0.0, `firebase-encoders*`, `firebase-iid-interop`, `firebase-installations` 20.0.0, `firebase-measurement-connector` 19.0.0 (an interface, no analytics), `transport-*` 5.0.0, `play-services-cloud-messaging` 17.4.0, `play-services-stats` 17.0.2; raises `play-services-base` 18.5.0 to 18.9.0, `-basement` to 18.10.0, `-tasks` 18.2.0 to 18.4.1 |
+
+No Firebase BoM, no analytics, no google-services Gradle plugin and no
+`google-services.json`: `PvApp` builds `FirebaseOptions` from four `BuildConfig` values
+and `FirebaseInitProvider` is removed by a merge rule (D-066). No Supabase library: the
+Realtime (Phoenix) protocol is spoken by `RealtimeSignalingService` over the OkHttp
+WebSocket; HTTP stays on `HttpsURLConnection`. Server side: Deno Edge Functions
+`turn-credentials` and `wake` with no imports beyond the runtime (`crypto.subtle` for
+HMAC-SHA1 and RS256). Test relay outside the repository: `github.com/pion/turn/v4` 4.1.4
+in `D:\tools\pv-turn` on the portable Go 1.27.5 (D-064).
+
+Measured (build `d-all.sh d`, lint 0 errors 86 warnings): APK sizes debug 53 420 518,
+benchmark 47 417 447, release (unsigned) 47 405 159 bytes (5A: 25 460 440, 19 374 501,
+19 366 309; the release growth of about 28 MB is 24.4 MB of native WebRTC code for the
+two ABIs plus Dex and resources); classes defined on the trial build with the three
+libraries: release and benchmark 17 996 (5A 15 337; `org.webrtc` 496, `okhttp3` 371,
+`okio` 124, `com.google.firebase` 449, `com.google.android.datatransport` 317, Play
+services about 2 100), debug 18 201. A release APK with one ABI would be about 34.5 MB
+(arm64-v8a) or 35.8 MB (x86_64); splits or a bundle are a Phase 6 item (CP-1).
+
+Merged manifests, all three variants (`manifest-check.py`): permissions `CAMERA`,
+`RECORD_AUDIO`, `INTERNET`, `ACCESS_NETWORK_STATE`, `WAKE_LOCK`, `POST_NOTIFICATIONS`,
+`FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`,
+`com.google.android.c2dm.permission.RECEIVE` plus the AGP
+`DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`; exported components exactly `LockActivity`
+and `FirebaseInstanceIdReceiver` (guarded by `com.google.android.c2dm.permission.SEND`,
+the second allowed export, T80), debug also `ScriptActivity`; services `ServeService`
+(`dataSync`), the app's `WakeReceiver` (a `FirebaseMessagingService`),
+`FirebaseMessagingService`, `ComponentDiscoveryService`, `TransportBackendDiscovery`,
+`JobInfoSchedulerService`, `MetadataHolderService`, `CredentialProviderMetadataHolder`,
+none exported; receiver `AlarmManagerSchedulerBroadcastReceiver` not exported; no
+provider.
