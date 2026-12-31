@@ -155,5 +155,7 @@ class ServingKeyStoreImpl(private val app: PvApp) : ServingKeyStore {
 class DebugHooks(app: PvApp) {
     init {
         app.servingKeys = ServingKeyStoreImpl(app)
+        app.wakeHook = { context, info -> ShareTrial.onWakeWhileLocked(context, info) }
+        app.afterUnlockHook = { context, next -> ShareTrial.afterUnlock(context, next) }
     }
 }

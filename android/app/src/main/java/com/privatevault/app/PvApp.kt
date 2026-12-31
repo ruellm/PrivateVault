@@ -45,6 +45,10 @@ class PvApp : Application() {
     lateinit var devices: DeviceRegistry
         private set
     @Volatile var servingKeys: ServingKeyStore? = null
+    // Stage 5C1 Milestone A trial hooks (debug build): a wake that arrives,
+    // and the intent the lock screen opens after a PIN.
+    @Volatile var wakeHook: ((Context, WakeInfo) -> Unit)? = null
+    @Volatile var afterUnlockHook: ((Context, Intent) -> Unit)? = null
 
     // Who signs for the owner now: the identity key while the vault is open,
     // else a certified serving key, else nobody.

@@ -350,7 +350,7 @@ class LockActivity : Activity(), LockController.Listener {
                 if (mode == MODE_CHANGE) {
                     finish()
                 } else {
-                    startActivity(Intent(this, MainActivity::class.java))
+                    openMain()
                     finish()
                 }
             }
@@ -406,10 +406,17 @@ class LockActivity : Activity(), LockController.Listener {
         }
     }
 
+    // The vault screen after an unlock; a hook may add to the intent.
+    private fun openMain() {
+        val next = Intent(this, MainActivity::class.java)
+        PvApp.of(this).afterUnlockHook?.invoke(this, next)
+        startActivity(next)
+    }
+
     override fun onLockStateChanged(state: LockState) {
         if (isFinishing) return
         if (state == LockState.UNLOCKED && mode == null) {
-            startActivity(Intent(this, MainActivity::class.java))
+            openMain()
             finish()
         } else if (state != LockState.UNLOCKED && mode != null) {
             finish()

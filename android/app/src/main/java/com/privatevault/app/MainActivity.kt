@@ -175,7 +175,7 @@ class MainActivity : Activity(), LockController.Listener {
                 name.startsWith("delete_video=") -> { { deleteVideo(name.substringAfter('=')) } }
                 name == "sweep" -> { { say("sweep: ${VideoItems.sweep(requireVault()).line()}") } }
                 // Phase 3F: the readback gate and the A/V sync probe, debug variant only.
-                name.startsWith("readback=") || name.startsWith("av_sync=") -> { {
+                name.startsWith("readback=") || name.startsWith("av_sync=") || name.startsWith("share_copy_trial") || name == "approval_trial" -> { {
                     val action = VideoProbes.vaultAction
                     if (action == null) say("$name: not available in this build") else action(name, requireVault(), ::say)
                 } }

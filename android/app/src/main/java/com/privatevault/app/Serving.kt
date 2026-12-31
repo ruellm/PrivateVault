@@ -72,6 +72,7 @@ class WakeReceiver : FirebaseMessagingService() {
             return
         }
         val info = WakeInfo(from, sid, received, message.priority, message.originalPriority, age)
+        app.wakeHook?.invoke(this, info)
         ServeService.start(this, info)
     }
 }
