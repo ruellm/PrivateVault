@@ -142,6 +142,8 @@ activity) works on this phone.
 | D-098 | No signed `status denied`: the recipient learns a denial, a cancel or a `missed` by polling `request_state` every 5 s; the cancel push has normal priority | 6, 7.2, 10 |
 | D-099 | Before the 5B connect code and scripts are removed, the scripts and the 5B debug sources are copied to `D:\pv-phase5b\archive` for the mobile-data tests before launch | 16 |
 | D-100 | The recipient viewer is bound to the session whose copy it shows; a `viewed` row with no end 5 minutes after `opened_at` reads as ended at `opened_at` plus 5 minutes (migration `0005_view_end.sql`) | 5.6, 10 |
+| D-101 | A close reported after the 5 minute limit is recorded at `opened_at` plus 5 minutes (migration `0006_view_end_cap.sql`); an end at the limit without the owner's report reads "5:00 at most, end not reported" | 3.3, 4.4, 5.6 |
+| D-102 | The idle lock does not fire while the recipient's waiting screen or viewer is in front; it starts again when that screen closes; the background and screen-off locks are unchanged | 3.3, 10 |
 
 ### 3.1 Checkpoint changes (2026-12-31)
 
@@ -201,6 +203,12 @@ its close to whichever request session was current, so a close from an earlier v
 could end a later request before it opened (Section 10); and a `viewed` row whose two
 reports never arrived stayed "viewing now" for good, which migration `0005_view_end.sql`
 settles by time (Section 5.6).
+
+Closing round (2027-01-01, after acceptance; app version unchanged): migration
+`0006_view_end_cap.sql` (developer, reviewed and live) caps a late `report_closed` at
+`opened_at` plus 5 minutes (D-101); the record reads an end written at the limit without
+the owner's report as "5:00 at most, end not reported" (D-101); the idle lock does not
+fire while the recipient's waiting screen or viewer is in front (D-102).
 
 ## 4. How it works, end to end
 
@@ -325,7 +333,9 @@ times viewed, last request, and "viewing now" (the latest row is `viewed` withou
 `closed_at`), revoked ones greyed. Opening a share lists `my_requests(share)`: local
 date and time, outcome, view duration (`closed_at - opened_at`), repeat taps, view code.
 A row with `sent_at` and no `opened_at` reads "sent, opening not confirmed", whatever its
-outcome (D-092). A field "Find view code" calls `find_view_code(code)`. No client reads
+outcome (D-092). A `viewed` row whose end is exactly `opened_at` plus 5 minutes with
+`closed_by_owner` false was ended by the server (5.6) and reads "5:00 at most, end not
+reported" (D-101); the owner's own close at 5:00 reads "5:00". A field "Find view code" calls `find_view_code(code)`. No client reads
 a table directly.
 
 ## 5. Server (migration `0004_sharing.sql`, D-074)
@@ -527,6 +537,14 @@ longest the view could have lasted; it reads as a 5:00 view and "viewing now" en
 in T3 when the owner's process was killed during a view and the recipient's close report
 went to another request (Section 10): without the rule the share read "viewing now" for
 good.
+
+Fourth rule, migration `0006_view_end_cap.sql` (closing round, D-101): `report_closed`
+on a `viewed` row writes `closed_at = least(now(), opened_at + 5 min)`, so an owner's
+phone that was offline and reports the end minutes or hours later cannot record a view
+longer than the limit; the migration also ends the rows already recorded longer. The
+owner's report still sets `closed_by_owner`, so the record tells an end the owner
+reported from one the server wrote at the limit (4.4). A close within the limit is
+recorded at its own time as before (T2 `RequestStateTest`).
 
 ## 6. Edge Function `request-view` (D-075; `supabase/functions/request-view/index.ts`)
 
@@ -894,6 +912,13 @@ sweep, `verify_all` and delete never see it; the media type list stays 1, 2, 3).
   session running at the time, and in T3 the close of an earlier viewer, leaving as a new
   request started, was reported against the new request (`closed_before_open`,
   `report_closed` refused `not_open`) while the earlier view kept no end.
+- Idle lock and the two recipient screens (closing round, D-102): `RequestActivity` and
+  `RecipientViewerActivity` hold the idle timer (`LockController.holdIdle`) from
+  `onStart` to `onStop`, so an untouched recipient is not idle-locked while waiting or
+  viewing and the request ends as `missed` on the server, not `cancelled` by the lock.
+  The timer starts again, with the full 5 minutes, when the screen closes. Leaving the
+  app (background lock after 700 ms) and the screen turning off lock as before. Both
+  screens have their own 5 minute limit (the server's `missed`, the viewer's stop).
 - The lock controller: the recipient's screens route to the lock screen when the vault
   locks (the vault is needed for the identity key and the record); a lock during a view
   closes the viewer and sends `closed`.
@@ -946,7 +971,7 @@ stay.
 | Test | Checks |
 |---|---|
 | `ShareServerTest` | A shares with B's handle: a `pending` contact and a share; a second share while pending is `pending_contact`; `shared` once, then `already` for a new share after a revoke while pending (review 3); B declines: A's `create_share` answers `not_available`, and still does after A blocks and unblocks (review 1), the row and the state staying; B accepts from declined; a second share arrives without a contact change; both block: each reads `blocked`, after one unblocks that side reads `declined` and the other still `blocked` (review 2); A cannot accept the request A made; C cannot answer; a block by A after a share revokes it (`my_shares` shows `revoked_at`, `shared_with_me` of B no longer lists it); A to C pending, then C shares with A: `accepted` (review 7) |
-| `RequestStateTest` | B requests (through the deployed function): `pending`, `sid` on the row for A and null for B; answering twice (`not_pending`); answering after revoke (`revoked` or `not_pending`); `answer_request` by B (`not_owner`); `cancel_request` by A (`not_requester`); `report_opened` on a `pending` row (`not_allowed`); the owner's `report_opened` before the requester's gives `viewed` and the requester's second one changes nothing (review 5); `report_sent` after the requester reported `failed` or opened still sets `sent_at` (review 4); the requester's `report_closed` then the owner's: `closed_at` moves to the owner's time and a later requester report leaves it (review 6); `report_closed` twice; a second request on the same share cancels the first (`cancelled`); `revoke_share` ends a pending row and an unopened allowed row and returns 2; `revoke_all_shares` returns the count and empties `shared_with_me`. `missed` and `expired` are not in T2 (no function moves time): the Milestone C script and T3 wait the real 5 minutes once |
+| `RequestStateTest` | B requests (through the deployed function): `pending`, `sid` on the row for A and null for B; answering twice (`not_pending`); answering after revoke (`revoked` or `not_pending`); `answer_request` by B (`not_owner`); `cancel_request` by A (`not_requester`); `report_opened` on a `pending` row (`not_allowed`); the owner's `report_opened` before the requester's gives `viewed` and the requester's second one changes nothing (review 5); `report_sent` after the requester reported `failed` or opened still sets `sent_at` (review 4); the requester's `report_closed` then the owner's: `closed_at` moves to the owner's time and a later requester report leaves it (review 6); `report_closed` twice; a close within the limit is recorded at its own time with `closed_by_owner` set by the owner's report, and an end at the limit without it reads "5:00 at most, end not reported" (D-101); a second request on the same share cancels the first (`cancelled`); `revoke_share` ends a pending row and an unopened allowed row and returns 2; `revoke_all_shares` returns the count and empties `shared_with_me`. `missed` and `expired` are not in T2 (no function moves time): the Milestone C script and T3 wait the real 5 minutes once |
 | `ShareAccessTest` | direct select, insert, update and delete on each table by A, B, C and anon: 42501 on every statement; function reads: C's `shared_with_me`, `my_shares`, `my_pending_requests` are empty and `request_state` and `my_requests` on A's objects raise `not_member` and `not_owner`; B's `request_state` has null `view_code`, `sid`, `request_sig`; A's has them; `view_topic_allowed` is true for A and B on a pending request, false for C, false for a denied request, false for `view:junk` and for a pair topic |
 | `RateLimitAndBlockTest` | two requests within a minute: the second answers 429 and `repeat_count` is 1; a request on a revoked share then another within a minute: 403 then 429 with `repeat_count` 1 on the `refused_revoked` row; after a block by B, `request` answers 403 and no row is written; `shared` to a blocked recipient is refused at `create_share`; the 21st contact request in a day answers `limit` (C makes 20 shares to fresh handles is not possible with three users: this check is reasoned from the SQL and marked not run) |
 | `SessionCertTest` (in `SignedMessageTest`) | a `pv-cert-2` for request R makes a session-key signature verify for R; the same certificate is refused for request S, after expiry, with a wrong owner, and with a forged signature; the `pv-req-1` text includes the `sid`, and a signature seen before is refused by the inbox |
@@ -1031,7 +1056,7 @@ at most 10 minutes); the view code (the row, the copy); the share record `shares
 | T92 | A stolen recipient session token asks for a view, or a captured request is shown again | the owner's app shows only requests whose `pv-req-1` signature (share, requester, `sid`, `ts`) verifies under the recipient's recorded identity key and was not seen before (D-077); the token alone cannot sign |
 | T93 | A forged approval or a forged owner | the server accepts Allow from the owner's session only; the recipient connects only after a `ready` signed by a key certified by the owner's identity key for this request id; the signaling policy admits the two members of the request only |
 | T94 | Replay of a session key or certificate | the certificate names one request id and expires after 10 minutes; `sid` and counters as in 5B |
-| T95 | A modified recipient app lies about `opened` and `closed` or keeps the photo open | not preventable; the record's opened and closed times come from the recipient's reports; the owner's own `sent_at` and `closed` reports bound what the recipient can claim ("sent, opening not confirmed"); the owner's 5 minute `stop` and the revoke `stop` are sent, not enforced (brief Section 6) |
+| T95 | A modified recipient app lies about `opened` and `closed` or keeps the photo open | not preventable; the record's opened and closed times come from the recipient's reports; the owner's own `sent_at` and `closed` reports bound what the recipient can claim ("sent, opening not confirmed"); the owner's 5 minute `stop` and the revoke `stop` are sent, not enforced (brief Section 6); since migration 0006 a close reported after the limit is recorded at `opened_at` plus 5 minutes and the record marks an end the owner did not report (D-101) |
 | T96 | A third user on the channel | the `view:` policies call `view_topic_allowed`, which admits the owner and the requester of a `pending`, `allowed` or `viewed` request and answers false for any other topic (T2) |
 | T97 | Unsolicited pushes to a phone | `wake` is gone; a push needs an active share, an accepted contact and the recipient's session, one per minute per share (T2); a blocked or unknown person reaches the phone through one contact request only, with one share and one push while it is pending, and at most 20 contact requests a day (brief acceptance 9) |
 | T98 | A changed profile key | compared with the recorded key before sharing (the `find_profile` call), before showing a request and before asking; the user must confirm a change (P5C-21); the first contact trusts the server once (T64 stays) |
@@ -1058,6 +1083,7 @@ theirs and live.
 | 4 Milestone C check: `python -I build/p5c1/c-check.py` | about 6 minutes, of which 5 are the real `missed` wait; `--ten` adds a 10 minute wait for the `allowed` to `failed` rule; `--quick` skips both waits and reports them as not run. The contact-request checks need no row between A and B (and A and C): the first run after the migration has none; before a rerun, truncate the three tables in the SQL editor, or the script reports those checks as not run |
 | 5 `TURN_HOST` check before device tests | `python -I build/p5c1/turn-check.py` (the 5B script moved) |
 | 6 (Milestone E) Run `supabase/migrations/0005_view_end.sql` in the SQL editor | replaces `requests_settle` and `request_settle_one` only (D-100); run on 2027-01-01 before the swapped T3 steps |
+| 7 (closing round) `supabase/migrations/0006_view_end_cap.sql` | written, reviewed, tested locally and deployed by the developer (D-101); replaces `report_closed` and ends the rows recorded longer than 5 minutes |
 
 Before the CP-8 removals in Milestone D (D-099, change 18): copy `build/p5b/*.sh`,
 `build/p5b/*.py` and the 5B debug sources (`ServingKey.kt`, the `connect=` and `serve_*`
@@ -1106,8 +1132,8 @@ written and the developer reviews the SQL before deploying anything.
   unlocked case. (2) Seen in step 7 of T3: a recipient who
   waits untouched is idle-locked after 5 minutes, and the waiting screen cancels the
   request about 2 s before the server marks it `missed`, so an untouched phone records
-  `cancelled`; the waiting screen could restart the idle timer while a request is
-  pending.
+  `cancelled`; done in the closing round: the two screens hold the idle timer while in
+  front (D-102).
 - Developer request (2027-01-01): the idle lock time (5 minutes, `LockController.idleTimeoutMs`)
   becomes a user setting with that default; a settings item for the UI/UX stage.
 - The 5 minute view limit is P5C-4 and is fixed in 5C1. A view length chosen at share

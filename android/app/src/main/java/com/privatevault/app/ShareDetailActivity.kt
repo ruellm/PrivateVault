@@ -23,10 +23,13 @@ class ShareDetailActivity : Activity(), LockController.Listener {
         fun describe(r: RequestRow): String {
             val t = Iso.local(r.requestedAt)
             val label = r.label()
-            val length = if (r.openedAt != null && r.closedAt != null) {
-                val s = (Iso.ms(r.closedAt) - Iso.ms(r.openedAt)) / 1000
-                ", ${s / 60}:${"%02d".format(s % 60)}"
-            } else ""
+            val ms = r.lengthMs()
+            val length = when {
+                ms == null -> ""
+                // The server wrote the end at the 5 minute limit (D-101).
+                r.endByLimit() -> ", 5:00 at most, end not reported"
+                else -> ", ${ms / 60_000}:${"%02d".format(ms / 1000 % 60)}"
+            }
             val repeats = if (r.repeatCount > 0) ", asked again ${r.repeatCount} times within a minute" else ""
             val attempts = if (r.attempts > 1) ", ${r.attempts} attempts" else ""
             return "$t  @${r.requesterHandle}  $label$length$repeats$attempts"

@@ -284,7 +284,8 @@ open class SupabaseHttpAccountService(private val baseUrl: String, private val a
             id ?: o.getString("id"), o.getString("share_id"), textOrNull(o, "owner_id"), o.getString("requester_id"), o.getString("requester_handle"),
             o.getString("requested_at"), textOrNull(o, "delivered_at"), textOrNull(o, "answered_at"), textOrNull(o, "sent_at"), textOrNull(o, "opened_at"),
             textOrNull(o, "closed_at"), o.getString("outcome"), o.optInt("repeat_count", 0), o.optInt("attempts", 0), o.optInt("push_count", 1),
-            textOrNull(o, "view_code"), textOrNull(o, "sid"), if (o.isNull("request_ts")) null else o.getLong("request_ts"), textOrNull(o, "request_sig")
+            textOrNull(o, "view_code"), textOrNull(o, "sid"), if (o.isNull("request_ts")) null else o.getLong("request_ts"), textOrNull(o, "request_sig"),
+            o.optBoolean("closed_by_owner", false)
         )
     } catch (e: JSONException) {
         throw AccountException(AccountException.Kind.Protocol, null, "request fields missing")

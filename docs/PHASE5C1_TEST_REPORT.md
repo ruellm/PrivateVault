@@ -254,6 +254,19 @@ no MediaStore row of the app (step 16), and the copy is wiped on Deny (`view: wi
 | 10 | Threat model Section 15 and the limits of Section 6 written | `docs/THREAT_MODEL.md` Section 15 (T90 to T99, residual risks); the limits in design Section 15 and the Limits section above |
 | 11 | Measured facts separated from assumptions | every measured line carries its run tag; the record row `9e18716c`, the MIUI switch and the unexercised 0005 rule are marked as not measured or not run |
 
+## Closing round (2027-01-01, after acceptance)
+
+Migration `0006_view_end_cap.sql` (developer) caps a late `report_closed` at `opened_at`
+plus 5 minutes (D-101); the record reads an end the server wrote at the limit without the
+owner's report as "5:00 at most, end not reported"; the idle lock holds while the
+recipient's waiting screen or viewer is in front (D-102). `RequestStateTest` 7 of 7 with
+the new checks (`t2-f-close2`): a close within the limit keeps its own time and
+`closed_by_owner`, and rows at the limit read as described. Device check (`F-missed`):
+an untouched emulator recipient, phone owner not answering, ended `missed` at 304 s with
+the idle timer held for the whole wait and released when the screen closed; Finding 2
+above is closed by D-102. The 0006 cap itself is covered by the developer's local and
+live tests, not by a run here.
+
 ## Devices after Stage 5C1 Milestone E
 
 - Xiaomi: debug 0.11.0 (build of 19:52 with D-100), the vault of 80 synthetic objects

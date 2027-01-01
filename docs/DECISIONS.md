@@ -1335,3 +1335,28 @@ Why: in the Milestone E device tests a viewer that closed as a new request start
 reported its close against the new request, which ended with `closed_before_open`, and
 the earlier view kept no end, so the share read "viewing now" for good once the owner's
 process had been killed during the view. 5 minutes is the longest a view can last.
+
+## D-101 A late close is capped at the 5 minute limit and the record says so (2027-01-01, Stage 5C1 closing round)
+
+Choice: `report_closed` on a `viewed` row writes `closed_at = least(now(), opened_at +
+5 minutes)` (migration `0006_view_end_cap.sql`, written and deployed by the developer);
+rows already recorded longer are ended at the limit. In the record, a `viewed` row with
+`closed_by_owner` false and an end exactly 5 minutes after opening reads "5:00 at most,
+end not reported"; the owner's own close at 5:00 reads "5:00".
+
+Why: an owner's phone that was offline when the view ended reports the end minutes or
+hours later, and without the cap the view read longer than it could have been. The
+0005 rule of D-100 ends a row nobody reported; this one bounds a report that arrives
+late. The record text separates the two ends the server writes from the ones the owner's
+phone reported.
+
+## D-102 The idle lock waits while the recipient's waiting screen or viewer is in front (2027-01-01, Stage 5C1 closing round)
+
+Choice: `RequestActivity` and `RecipientViewerActivity` hold the idle timer from `onStart`
+to `onStop` (`LockController.holdIdle` and `releaseIdle`); it starts again, with the full
+time, when the screen closes. The background lock and the screen-off lock are unchanged.
+
+Why: in the Milestone E tests an untouched recipient was idle-locked after 5 minutes and
+its waiting screen cancelled the request about 2 s before the server marked it `missed`,
+so the owner's record read `cancelled` for a request nobody answered. Both screens have
+their own 5 minute limit, so the hold cannot outlast a view or a wait.

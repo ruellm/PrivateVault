@@ -67,14 +67,30 @@ class RequestRow(
     val id: String, val shareId: String, val ownerId: String?, val requesterId: String, val requesterHandle: String,
     val requestedAt: String, val deliveredAt: String?, val answeredAt: String?, val sentAt: String?, val openedAt: String?,
     val closedAt: String?, val outcome: String, val repeatCount: Int, val attempts: Int, val pushCount: Int,
-    val viewCode: String?, val sid: String?, val requestTs: Long?, val requestSig: String?
+    val viewCode: String?, val sid: String?, val requestTs: Long?, val requestSig: String?,
+    val closedByOwner: Boolean = false
 ) {
+    companion object {
+        const val VIEW_LIMIT_MS = 5L * 60L * 1000L
+    }
+
     // The record label of D-092.
     fun label(): String = when {
         outcome == "viewed" -> "viewed"
         sentAt != null && openedAt == null -> "sent, opening not confirmed"
         else -> outcome
     }
+
+    // The view length in ms, or null when the row has no opened or closed time.
+    fun lengthMs(): Long? {
+        if (openedAt == null || closedAt == null) return null
+        return Iso.ms(closedAt) - Iso.ms(openedAt)
+    }
+
+    // True when the end was written by the server at the 5 minute limit and
+    // not by the owner's report (migrations 0005 and 0006, D-101): the view
+    // lasted up to 5 minutes and its real end is unknown.
+    fun endByLimit(): Boolean = outcome == "viewed" && !closedByOwner && lengthMs() == VIEW_LIMIT_MS
 }
 
 class AnswerResult(val status: String, val viewCode: String?, val requesterId: String?, val requesterHandle: String?, val sid: String?)

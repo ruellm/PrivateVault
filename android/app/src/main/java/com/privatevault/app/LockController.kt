@@ -93,6 +93,7 @@ class LockController(
     @Volatile var lastUnlockMs: Long = 0
         private set
     private val idleRunnable = Runnable { requestLock("idle") }
+    @Volatile private var idleHolds = 0
 
     val state: LockState get() = current
     val dir: File get() = Vault.dirFor(vaults.filesDir)
@@ -428,6 +429,7 @@ class LockController(
         synchronized(gate) {
             if (current != LockState.UNLOCKED) return
             main.removeCallbacks(idleRunnable)
+            idleHolds = 0
             setState(LockState.LOCKING)
             Log.i(TAG, "lock: locking ($reason)")
             // A recording ends first: its open segment is encrypted and the
@@ -448,11 +450,28 @@ class LockController(
         }
     }
 
-    // User interaction: restarts the idle timer.
+    // User interaction: restarts the idle timer. While a hold is on, the
+    // timer stays off and starts again at the release.
     fun touch() {
         if (current != LockState.UNLOCKED) return
         main.removeCallbacks(idleRunnable)
+        if (idleHolds > 0) return
         main.postDelayed(idleRunnable, idleTimeoutMs)
+    }
+
+    // The recipient's waiting screen and viewer hold the idle timer while
+    // they are in front (D-102); they have their own 5 minute limits. The
+    // background and screen-off locks are not affected. Main thread.
+    fun holdIdle(who: String) {
+        idleHolds++
+        main.removeCallbacks(idleRunnable)
+        Log.i(TAG, "lock: idle timer held ($who)")
+    }
+
+    fun releaseIdle(who: String) {
+        if (idleHolds > 0) idleHolds--
+        Log.i(TAG, "lock: idle timer released ($who)")
+        touch()
     }
 
     // Erase in the order of design Section 10. Returns the core status of the

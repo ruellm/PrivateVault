@@ -120,7 +120,13 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
         if (hold > 0) main.postDelayed({ close("hold") }, hold)
     }
 
+    override fun onStart() {
+        super.onStart()
+        lock.holdIdle("viewer")
+    }
+
     override fun onStop() {
+        lock.releaseIdle("viewer")
         close("left")
         super.onStop()
     }

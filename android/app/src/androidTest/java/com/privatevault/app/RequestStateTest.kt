@@ -6,6 +6,7 @@ import com.privatevault.app.ShareTestSupport.request
 import com.privatevault.app.ShareTestSupport.service
 import com.privatevault.app.ShareTestSupport.state
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -97,11 +98,22 @@ class RequestStateTest {
         assertEquals("closed", service.reportClosed(b, id, "viewed"))
         val byRequester = state(a, id).closedAt
         assertNotNull(byRequester)
+        // request_state has no closed_by_owner column; my_requests returns the whole row.
+        assertFalse(service.myRequests(a, shareId).first().closedByOwner)
         Thread.sleep(1100)
         assertEquals("closed", service.reportClosed(a, id, "viewed"))
         val byOwner = state(a, id).closedAt
         assertNotEquals(byRequester, byOwner)
         assertTrue(Iso.ms(byOwner) > Iso.ms(byRequester))
+        // Migration 0006 caps a late close at opened_at plus 5 minutes; a
+        // close within the limit is recorded at its own time, as before.
+        val closedRow = service.myRequests(a, shareId).first()
+        assertEquals(byOwner, closedRow.closedAt)
+        assertTrue(closedRow.closedByOwner)
+        val length = closedRow.lengthMs()!!
+        assertTrue("length $length ms", length in 1000L until RequestRow.VIEW_LIMIT_MS)
+        assertFalse(closedRow.endByLimit())
+        assertTrue(ShareDetailActivity.describe(closedRow).contains("viewed, 0:0"))
         assertEquals("closed", service.reportClosed(b, id, "viewed"))
         assertEquals(byOwner, state(a, id).closedAt)
         assertEquals("closed", service.reportClosed(a, id, "viewed"))
@@ -116,6 +128,28 @@ class RequestStateTest {
         assertEquals(1, record.size)
         assertEquals("viewed", record[0].label())
         assertEquals("not_owner", raised { service.myRequests(b, shareId) })
+    }
+
+    // D-101: an end written by the server at the limit, with no owner report,
+    // reads "5:00 at most, end not reported"; the owner's own close at 5:00
+    // reads as a length.
+    @Test
+    fun endAtTheLimitWithoutTheOwnerReadsAsUnknown() {
+        fun row(closedByOwner: Boolean, lengthMs: Long) = RequestRow(
+            "r", shareId, a.userId, b.userId, "someone", "2027-01-01T10:00:00.000000+00:00", null, null,
+            "2027-01-01T10:00:02.000000+00:00", "2027-01-01T10:00:03.250000+00:00",
+            java.time.OffsetDateTime.parse("2027-01-01T10:00:03.250000+00:00").plusNanos(lengthMs * 1_000_000).toString(),
+            "viewed", 0, 1, 1, null, null, null, null, closedByOwner
+        )
+        val byLimit = row(false, RequestRow.VIEW_LIMIT_MS)
+        assertTrue(byLimit.endByLimit())
+        assertTrue(ShareDetailActivity.describe(byLimit).endsWith("viewed, 5:00 at most, end not reported"))
+        val ownerAtLimit = row(true, RequestRow.VIEW_LIMIT_MS)
+        assertFalse(ownerAtLimit.endByLimit())
+        assertTrue(ShareDetailActivity.describe(ownerAtLimit).endsWith("viewed, 5:00"))
+        val short = row(false, 3_000)
+        assertFalse(short.endByLimit())
+        assertTrue(ShareDetailActivity.describe(short).endsWith("viewed, 0:03"))
     }
 
     @Test

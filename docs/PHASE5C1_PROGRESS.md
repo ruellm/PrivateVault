@@ -19,6 +19,41 @@ T3 logs `E0-*` to `E16-*`, `S1-*` to `S7-*`, `B1-*`, the T2 logs `t2-e1`, `t2-e2
 `t2-e-final`, the samples `watermark_sample.jpg`, `watermark_white.jpg`,
 `watermark_yellow.jpg`, and `phone-screen-timeout.orig`.
 
+## Closing round log (2027-01-01, after acceptance)
+
+1. `git status`: only the untracked `supabase/migrations/0006_view_end_cap.sql` from the
+   developer (reviewed, tested locally and live; left as it is). It caps `report_closed`
+   at `opened_at` plus 5 minutes and ends the rows recorded longer. Recorded as D-101
+   (design 3.3, 4.4, 5.6, 13, 16, T95; `DECISIONS.md`; `THREAT_MODEL.md` T95).
+2. Record text: `RequestRow` reads `closed_by_owner` (`my_requests` returns the whole
+   row; `request_state` has no such column, so the first test run checked it on the
+   wrong function and was corrected), `lengthMs()` and `endByLimit()`;
+   `ShareDetailActivity.describe` reads "5:00 at most, end not reported" for a `viewed`
+   row with `closed_by_owner` false and an end exactly 5 minutes after opening.
+3. Idle lock (D-102): `LockController.holdIdle` and `releaseIdle`; `RequestActivity` and
+   `RecipientViewerActivity` hold from `onStart` to `onStop`; `touch()` schedules nothing
+   while a hold is on; a lock resets the holds. Background and screen-off locks
+   unchanged.
+4. T2 `RequestStateTest`: the owner-wins test also checks that a close within the limit
+   keeps its own time with `closed_by_owner` true and reads "viewed, 0:0x"; a new test
+   builds rows at the limit with and without the owner's report and checks the text.
+   Build, test APK and lint (`build-f-close.log`): BUILD SUCCESSFUL, 0 errors, 129
+   warnings. `RequestStateTest` (`t2-f-close2`): **7 of 7** (the first run, `t2-f-close`,
+   failed on the check described above and was corrected).
+5. Device check (`F-missed`, both logs): debug build installed on the Xiaomi over its
+   vault and on the emulator with a fresh vault (the class run uninstalls it; signed in
+   again by taps, key published, device registered). The emulator asked to view the
+   benchmark share and was left untouched, the phone dozing with the app not running:
+   `lock: idle timer held (waiting)`, `request: fe3dac69 sent at 2656 ms`, no
+   `lock: locking (idle)` in the 5 minutes, `request: failed missed`,
+   `outcome=missed 304460 ms`, then `lock: idle timer released (waiting)` when the
+   screen closed. The phone received the push, posted the notification and, when the
+   developer unlocked it during the wait, refused the request with `signature failed,
+   not shown`: the emulator's fresh vault has a new identity key that the phone's share
+   record has not accepted (design 8.7); the owner was meant not to answer, so the check
+   stands. Emulator and Gradle daemons stopped; no relay was needed (no channel opens
+   for a missed request). `git status` and `git diff` read; secret scan: nothing.
+
 ## Milestone E log (2027-01-01)
 
 1. `git status` clean at `9935b58`. Part 1, watermark: `ShareCopy.kt` rewritten to the

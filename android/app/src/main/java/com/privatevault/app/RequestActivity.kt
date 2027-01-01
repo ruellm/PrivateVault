@@ -186,12 +186,14 @@ class RequestActivity : Activity(), LockController.Listener, RequestSession.List
     override fun onStart() {
         super.onStart()
         started = true
+        lock.holdIdle("waiting")
         if (routeIfLocked()) return
         if (viewerStarted) finishWith(session?.lastOutcome?.takeIf { it.isNotEmpty() } ?: "closed")
     }
 
     override fun onStop() {
         started = false
+        lock.releaseIdle("waiting")
         // Home or another app while waiting: the request is cancelled (P5C-3).
         if (!isFinishing && !viewerStarted && !over && session != null) leave("left")
         super.onStop()
