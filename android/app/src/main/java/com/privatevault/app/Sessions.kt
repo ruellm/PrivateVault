@@ -512,6 +512,8 @@ class ViewSession(
 // The one request session of the recipient's process (Section 10): from the
 // tap on a share to the end of the view. Drives the waiting screen and the
 // viewer through the listener, all on its own thread.
+// The request session running now, for the inbox: a block of the owner
+// cancels it. The viewer does not use it; it is bound to its own session.
 object RequestSessions {
     @Volatile var current: RequestSession? = null
 }
@@ -548,6 +550,10 @@ class RequestSession(
     private var thread: Thread? = null
     @Volatile var lastOutcome = ""
         private set
+
+    // Set by the viewer showing this session's copy; called with the stop
+    // reason when the owner stops the view or the channel is lost.
+    @Volatile var viewerStop: ((String) -> Unit)? = null
 
     fun start() {
         RequestSessions.current = this

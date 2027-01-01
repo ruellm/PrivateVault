@@ -1188,9 +1188,14 @@ Allow without it.
 ## D-080 The copy (2027-01-01, Stage 5C1)
 
 Choice: decode, apply the orientation, scale to at most 2560 px on the long side, draw
-the diagonal watermark (handle, date and time, view code), encode JPEG quality 85 with
-no metadata, all in memory. The scaled bitmap is made when the approval screen opens,
-the watermark and the encoding after Allow.
+the diagonal watermark (handle and view code; the date is in the record the code leads
+to), encode JPEG quality 85 with no metadata, all in memory. The scaled bitmap is made
+when the approval screen opens, the watermark and the encoding after Allow. The look,
+fixed in Stage 5C1 Milestone E with every size relative to the long side (values for
+2560 px): regular weight, 40 px, rows 230 px apart, 110 px between repeats, every second
+row shifted by half a repeat, 30 degrees, white alpha 56 over black alpha 48 offset 1 px.
+This replaces P5C-12 of the Stage 5C1 brief (handle, date and code): the code leads to
+the date and time in the record, so the date is not drawn.
 
 ## D-081 The view code comes from the server (2027-01-01, Stage 5C1)
 
@@ -1317,3 +1322,16 @@ Choice: a denied request has no channel; the recipient learns a denial, a cancel
 Choice: `build/p5b/` scripts and the 5B debug and main sources at commit `d007e74` are
 copied to `D:\pv-phase5b\archive` before `connect=`, the serving key, `wake` and the
 cells scripts leave the tree. They are needed for the mobile-data tests before launch.
+
+## D-100 A viewer reports to its own session; a viewing with no end is closed by time (2027-01-01, Stage 5C1)
+
+Choice: the recipient's waiting screen hands the copy to the viewer together with the
+session that received it, and the viewer reports opened and closed, and takes the stop
+callback, on that session only. On the server, a `viewed` row with no `closed_at` 5
+minutes after `opened_at` reads as closed at `opened_at` plus 5 minutes (migration
+`0005_view_end.sql`), beside the `missed` and `failed` rules of D-083.
+
+Why: in the Milestone E device tests a viewer that closed as a new request started
+reported its close against the new request, which ended with `closed_before_open`, and
+the earlier view kept no end, so the share read "viewing now" for good once the owner's
+process had been killed during the view. 5 minutes is the longest a view can last.

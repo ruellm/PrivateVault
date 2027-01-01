@@ -16,14 +16,18 @@ import java.util.concurrent.LinkedBlockingQueue
 
 // Hands the verified copy and the stop signal from the request session to
 // the viewer, and the outcome to a waiting script. One view at a time.
+// Hands the copy and the session it belongs to from the waiting screen to
+// the viewer, so the viewer reports opened and closed to that session and
+// to no other (a close from an earlier viewer must not end a later request).
 object ViewBridge {
-    @Volatile private var copy: ByteArray? = null
-    @Volatile var onStopped: ((String) -> Unit)? = null
+    class Handoff(val copy: ByteArray, val session: RequestSession)
+
+    @Volatile private var handoff: Handoff? = null
     @Volatile var holdMs = 0L
     val results = LinkedBlockingQueue<String>()
 
-    fun put(bytes: ByteArray) { copy = bytes }
-    fun take(): ByteArray? { val c = copy; copy = null; return c }
+    fun put(bytes: ByteArray, session: RequestSession) { handoff = Handoff(bytes, session) }
+    fun take(): Handoff? { val h = handoff; handoff = null; return h }
 }
 
 // "Waiting for approval" (docs/PHASE5C1_DESIGN.md Section 10): the request
@@ -227,11 +231,12 @@ class RequestActivity : Activity(), LockController.Listener, RequestSession.List
     }
 
     override fun onCopy(copy: ByteArray) {
-        ViewBridge.put(copy)
+        val s = session ?: return
+        ViewBridge.put(copy, s)
         main.post {
             if (isFinishing || over) {
-                ViewBridge.take()?.fill(0)
-                session?.closed()
+                ViewBridge.take()?.copy?.fill(0)
+                s.closed()
                 return@post
             }
             viewerStarted = true
@@ -252,6 +257,6 @@ class RequestActivity : Activity(), LockController.Listener, RequestSession.List
     }
 
     override fun onViewStopped(reason: String) {
-        ViewBridge.onStopped?.invoke(reason)
+        session?.viewerStop?.invoke(reason)
     }
 }

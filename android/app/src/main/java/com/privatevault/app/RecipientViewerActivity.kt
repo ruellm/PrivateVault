@@ -33,6 +33,8 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
     private lateinit var label: TextView
     private lateinit var timerText: TextView
     private var bitmap: Bitmap? = null
+    private var session: RequestSession? = null
+    private val stop: (String) -> Unit = { reason -> main.post { close(if (reason == "lost") "lost" else "stopped") } }
     private var closed = false
     private var openedAt = 0L
     private val timer = object : Runnable {
@@ -62,11 +64,13 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) window.setHideOverlayWindows(true)
-        val copy = ViewBridge.take()
-        if (copy == null || lock.state != LockState.UNLOCKED) {
+        val handoff = ViewBridge.take()
+        if (handoff == null || lock.state != LockState.UNLOCKED) {
             finish()
             return
         }
+        val copy = handoff.copy
+        session = handoff.session
         lock.addListener(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -101,16 +105,16 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
         }
         if (b == null) {
             label.text = "The copy could not be shown"
-            RequestSessions.current?.closed()
+            session?.closed()
             closed = true
             return
         }
         bitmap = b
         photo.setPhoto(b, 0)
         openedAt = System.currentTimeMillis()
-        RequestSessions.current?.opened()
+        session?.opened()
         Log.i(TAG, "viewer: opened ${b.width}x${b.height}")
-        ViewBridge.onStopped = { reason -> main.post { close(if (reason == "lost") "lost" else "stopped") } }
+        session?.viewerStop = stop
         main.post(timer)
         val hold = ViewBridge.holdMs
         if (hold > 0) main.postDelayed({ close("hold") }, hold)
@@ -124,7 +128,7 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
     override fun onDestroy() {
         close("destroyed")
         if (this::photo.isInitialized) lock.removeListener(this)
-        ViewBridge.onStopped = null
+        session?.let { if (it.viewerStop === stop) it.viewerStop = null }
         super.onDestroy()
     }
 
@@ -133,7 +137,7 @@ class RecipientViewerActivity : Activity(), LockController.Listener {
         closed = true
         main.removeCallbacks(timer)
         Log.i(TAG, "viewer: closed ($reason) after ${if (openedAt > 0) System.currentTimeMillis() - openedAt else 0} ms")
-        RequestSessions.current?.closed()
+        session?.closed()
         if (this::photo.isInitialized) photo.setPhoto(null, 0)
         PhotoLoader.dispose(bitmap)
         bitmap = null

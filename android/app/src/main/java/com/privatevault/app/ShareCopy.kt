@@ -6,12 +6,12 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -84,39 +84,88 @@ object ShareCopy {
         return Prepared(scaled, srcW, srcH)
     }
 
-    fun watermarkText(handle: String, code: String, nowMs: Long = System.currentTimeMillis()): String =
-        "@$handle  ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(nowMs))}  $code"
+    // The watermark (Section 8.3). The values name a copy with a 2560 px long
+    // side; every size scales with the long side of the copy. The view code
+    // leads to the date in the owner's record, so the text carries none.
+    const val MARK_BASE = 2560f
+    const val MARK_TEXT = 40f
+    const val MARK_ROW = 230f
+    const val MARK_GAP = 110f
+    const val MARK_EDGE = 1f
+    const val MARK_ANGLE = -30f
+    const val MARK_TEXT_ALPHA = 56
+    const val MARK_EDGE_ALPHA = 48
 
-    // Step 3: repeated diagonal text over the whole picture, a dark stroke
-    // offset under a light one so it reads on any background and cannot be
-    // cropped away.
+    fun watermarkText(handle: String, code: String): String = "@$handle  $code"
+
+    fun markPaint(w: Int, h: Int): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = max(w, h) * MARK_TEXT / MARK_BASE
+        typeface = Typeface.DEFAULT
+    }
+
+    // The baseline start of every placement of the text, in the frame turned
+    // by MARK_ANGLE about the centre of a w by h picture: rows MARK_ROW apart,
+    // repeats MARK_GAP apart, every second row shifted by half a repeat,
+    // enough rows and repeats to cover the turned picture.
+    fun markPlacements(w: Int, h: Int, textWidth: Float, place: (Float, Float) -> Unit) {
+        val s = max(w, h) / MARK_BASE
+        val cx = w / 2f
+        val cy = h / 2f
+        val r = hypot(w.toFloat(), h.toFloat()) / 2f + MARK_TEXT * s
+        val row = MARK_ROW * s
+        val repeat = textWidth + MARK_GAP * s
+        val rows = ceil(r / row).toInt()
+        val first = ceil((r + textWidth) / repeat)
+        for (k in -rows..rows) {
+            val y = cy + k * row
+            var x = cx - first * repeat + Math.floorMod(k, 2) * repeat / 2f
+            while (x < cx + r) {
+                place(x, y)
+                x += repeat
+            }
+        }
+    }
+
+    // Step 3: the text at every placement, a dark copy offset by MARK_EDGE
+    // under a light one, so it reads on light and on dark areas.
     fun watermark(b: Bitmap, text: String) {
         val c = Canvas(b)
-        val size = max(b.width, b.height) / 36f
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = size
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val w = paint.measureText(text)
+        val paint = markPaint(b.width, b.height)
+        val edge = MARK_EDGE * max(b.width, b.height) / MARK_BASE
+        val width = paint.measureText(text)
         c.save()
-        c.rotate(-30f, b.width / 2f, b.height / 2f)
-        val stepY = size * 4.5f
-        val stepX = w + size * 2
-        var row = 0
-        var y = -b.height.toFloat()
-        while (y < b.height * 2f) {
-            var x = -b.width.toFloat() + (row % 2) * stepX / 2
-            while (x < b.width * 2f) {
-                paint.color = Color.argb(70, 0, 0, 0)
-                c.drawText(text, x + 2, y + 2, paint)
-                paint.color = Color.argb(110, 255, 255, 255)
-                c.drawText(text, x, y, paint)
-                x += stepX
-            }
-            y += stepY
-            row++
+        c.rotate(MARK_ANGLE, b.width / 2f, b.height / 2f)
+        markPlacements(b.width, b.height, width) { x, y ->
+            paint.color = Color.argb(MARK_EDGE_ALPHA, 0, 0, 0)
+            c.drawText(text, x + edge, y + edge, paint)
+            paint.color = Color.argb(MARK_TEXT_ALPHA, 255, 255, 255)
+            c.drawText(text, x, y, paint)
         }
         c.restore()
+    }
+
+    // The four corners of the code glyphs of every placement, in picture
+    // coordinates, eight floats a box (x0, y0, x1, y1, x2, y2, x3, y3). The
+    // crop test of Section 13 reads them. The text must end with the code.
+    fun markCodeBoxes(w: Int, h: Int, text: String, code: String): List<FloatArray> {
+        val paint = markPaint(w, h)
+        val edge = MARK_EDGE * max(w, h) / MARK_BASE
+        val width = paint.measureText(text)
+        val start = paint.measureText(text, 0, text.length - code.length)
+        val bounds = Rect()
+        paint.getTextBounds(code, 0, code.length, bounds)
+        val m = Matrix().apply { setRotate(MARK_ANGLE, w / 2f, h / 2f) }
+        val boxes = ArrayList<FloatArray>()
+        markPlacements(w, h, width) { x, y ->
+            val l = x + start + bounds.left
+            val t = y + bounds.top
+            val rr = x + start + bounds.right + edge
+            val bb = y + bounds.bottom + edge
+            val pts = floatArrayOf(l, t, rr, t, rr, bb, l, bb)
+            m.mapPoints(pts)
+            boxes.add(pts)
+        }
+        return boxes
     }
 
     // Step 4: the JPEG bytes. The bitmap is erased and recycled by the caller.
@@ -147,8 +196,8 @@ object ShareCopy {
     }
 
     // Steps 3 to 5 together, for the approval flow and the sample.
-    fun finish(prepared: Prepared, handle: String, code: String, nowMs: Long = System.currentTimeMillis()): ByteArray {
-        watermark(prepared.bitmap, watermarkText(handle, code, nowMs))
+    fun finish(prepared: Prepared, handle: String, code: String): ByteArray {
+        watermark(prepared.bitmap, watermarkText(handle, code))
         val bytes = encode(prepared.bitmap)
         PhotoLoader.dispose(prepared.bitmap)
         return bytes

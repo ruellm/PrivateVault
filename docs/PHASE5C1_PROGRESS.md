@@ -3,20 +3,91 @@
 Working log for Claude Code sessions. Updated after each milestone. Newest state first.
 Brief: `docs/PHASE5C1_BRIEF.md` (supplied by the developer).
 
-## Current state (2027-01-01)
+## Current state (2027-01-01, Milestone E)
 
-Milestones A to D done. Milestone D put the design on the phones: the record functions
-in the core (T1 22 of 22), the share record, the sharing screens, the inbox and the
-approval screen, the serving session with the in-memory session key, the recipient
-screens and viewer, revoke, block and erase, the debug actions of design Section 12, the
-T2 tests of Section 13, and one full share, approval and view by push between the Xiaomi
-and the emulator (log below). The T3 checklist has not started.
+Milestones A to E done. Milestone E ran the T3 checklist of design Section 13 on the
+Xiaomi (owner) and the emulator (recipient) and once with the roles swapped, settled the
+watermark look (design 8.3, D-080), fixed two faults found in the swapped run (viewer
+bound to its session, viewing with no end settled by time; D-100, migration
+`0005_view_end.sql`), reran T2 after the fix, and wrote `docs/PHASE5C1_TEST_REPORT.md`.
+T1 was not rerun (no core change after Milestone D). Open items from the run are in the
+report's Findings and in design Section 18 (developer requests for the UI/UX stage).
 
-Helper scripts and results under `build/p5c1/` (not committed): `t1.sh`, `t2-only.sh`,
-`t2-class.sh`, `emu-5c1.sh`, `emu-start-window.sh`, `phone-5c1.sh`, `c-check.py` with
-`c-check-1.out` and `c-check-2.out`, `turn-check.py`, `d-all.sh`, `d-check.sh`,
-`manifest-check.py`, the Milestone D build outputs `d-assemble*.out`, `t1d-*.log`,
-`t2-d*.log` and results. `wake.py` is obsolete (`wake` is deleted).
+Helper scripts and results under `build/p5c1/` (not committed): the Milestone D set plus
+`e11-watch.sh`, `s4-revoke.sh`, `s5-lock.sh`, `mark-look.py`, `pv-copy-sample.sh`, the
+T3 logs `E0-*` to `E16-*`, `S1-*` to `S7-*`, `B1-*`, the T2 logs `t2-e1`, `t2-e2`,
+`t2-e-final`, the samples `watermark_sample.jpg`, `watermark_white.jpg`,
+`watermark_yellow.jpg`, and `phone-screen-timeout.orig`.
+
+## Milestone E log (2027-01-01)
+
+1. `git status` clean at `9935b58`. Part 1, watermark: `ShareCopy.kt` rewritten to the
+   developer's look (text `@<handle>  <view code>`, no date, regular, sizes relative to
+   the long side: 40, 230, 110 px at 2560, half-repeat shift on every second row, 30
+   degrees, white alpha 56 over a black edge offset 1 px), with a placement routine the
+   test reads code boxes from. `ShareCopyTest`: exact text, differ floor 1 percent
+   (3.8 measured), white and light yellow samples, crop test. Readability on white and
+   yellow after JPEG 85 and half scaling was read from the sample pixels (`mark-look.py`):
+   the code stayed legible at edge alpha 34; the crop test with the widest 20 character
+   handle (20 times m) failed on the portrait copy, 2535 of 34454 crops without a whole
+   code, confirmed by a host replica with the emulator font (2693): the text is 966 px
+   wide and a 640 px crop offers at most 739 px along the text. Reported with two
+   options; the developer chose to keep 230 and 110, test with a 20 character handle of
+   ordinary letters, state the wide-letter limit, and raise the edge to alpha 48.
+   Samples rewritten; darkest mark pixel on white at half size 205 (was 219 at 34).
+   `ShareCopyTest` 6 of 6 (`t2-e2`), 0 misses on portrait, landscape and square.
+   Design 8.3, 3.3, Section 13, D-080 (design and `DECISIONS.md`), T91 in the design and
+   `THREAT_MODEL.md`: no date; P5C-12 of the brief recorded as replaced.
+2. Part 2 setup: relay started, `turn-check.py` passed, debug 0.11.0 on both devices
+   (the Xiaomi over its vault, the emulator with a fresh vault, signed in, notifications
+   granted by `pm grant` after the sign-in left them off, device registered). The
+   Xiaomi had Wi-Fi off (requests timed out); enabled from adb, same subnet as the PC.
+   The Milestone D share revoked from the phone, then the developer truncated the three
+   sharing tables so the contact step started from no row.
+3. T3 owner run, steps 1 to 16 and the benchmark build, in the order of Section 13; the
+   per-step evidence is the T3 table of the report. Deviations: step 4 first try showed
+   no lock screen notification with the screen off (the app posted it; MIUI did not show
+   it; retry passed); the emulator idle lock cancels an unanswered request about 2 s
+   before `missed` (steps 4, 7 first tries, 13), so step 7 was measured with the
+   emulator tapped once a minute; two `too_soon` refusals came from my own sequencing
+   under a minute; step 8 first try was unanswered and went `missed`. The scripted
+   `view=` on a revoked share answers `no share` before any request, so
+   `refused_revoked` is not reachable from the app. The two Milestone D log fixes hold
+   (`receipt=<ms>`, `outcome closed`).
+4. Swapped run: share, view, deny, revoke while viewing, lock after Allow, long view
+   with the MIUI recorder (black) and screenshot (refused), block and unblock. The first
+   deny try was started while the phone's previous 2 minute view was open and the owner
+   app had been force-stopped by the runner: the phone's viewer close went to the new
+   request's session (`report_closed failed -> not_open`, `closed_before_open`), and the
+   old view `9e18716c` stayed "viewing now" until a late report ended it at 6:45.
+   Reported; the developer said to fix what needs fixing. Fix: `ViewBridge` carries the
+   session with the copy, the viewer reports `opened`, `closed` and the stop callback to
+   that session only; `0005_view_end.sql` adds the third settle rule. Design 5.6, 10,
+   3.3, 16, D-100 (design and `DECISIONS.md`). Build and lint (`build-e-fix.log`):
+   BUILD SUCCESSFUL, 0 errors 129 warnings; installed on both devices at 19:52; the
+   developer ran 0005 in the SQL editor. The emulator runner's `am start` of a second
+   `ScriptActivity` is a no-op while one is in the task, so the owner's revoke was done
+   by a uiautomator tap on the Revoke share button (`s4-revoke.sh`).
+5. Developer requests recorded in design Section 18: an in-app notifications marker and
+   list instead of the approval screen opening by itself (changes the D-087 route for
+   the unlocked case), the waiting screen keeping the idle timer alive, the idle lock
+   time as a user setting with the 5 minute default, and the 5 minute limit question
+   for videos (5D).
+6. Benchmark build on the Xiaomi: one share by hand and one view, `viewed`, 3.0 s
+   (`B1-*`); debug reinstalled afterwards.
+7. Part 3, full T2 after the fix (`t2-e-final`): **155 tests, 2 failures, 1 skipped**, 958 s
+   (`t2-e-final-results.xml`, logcat `t2-e-final-logcat.txt`).
+   `LoopbackViewTest.wrongAnnouncedHashIsAMismatch` failed at `owner.send` in 0.117 s:
+   the test waited for the recipient channel only and the owner channel opened 3 ms
+   later (a test race, passed by luck in Milestone D). `VideoCaptureTest.
+   recordPlayStopsAndOrphans`: the goldfish camera refused the capture-screen stream
+   (`No such device (-19)`, `Broken pipe (-32)`, `CAMERA_ERROR`), as in Milestone D runs
+   3 and 4. Reported; the developer said to fix any bug found: the test now waits for
+   both channels; the two classes rerun once (`t2-e-rerun`): 4 of 4. No app code changed
+   after the full run.
+8. Report written; phone screen timeout restored to 10 minutes; relay, emulator and
+   Gradle daemons stopped; `git status` and `git diff` read; secret scan of the new and
+   changed files: nothing.
 
 ## Milestone D log (2027-01-01)
 

@@ -112,6 +112,7 @@ class LoopbackViewTest {
             recipient.expect(copy.size.toLong(), keep = true)
             recipient.offer()
             assertTrue(recipientSide.open.await(20, TimeUnit.SECONDS))
+            assertTrue(ownerSide.open.await(20, TimeUnit.SECONDS))
             assertTrue(owner.send(copy) >= 0)
             val got = recipientSide.done.poll(30, TimeUnit.SECONDS)
             assertNotNull(got)
