@@ -406,11 +406,10 @@ class LockActivity : Activity(), LockController.Listener {
         }
     }
 
-    // The vault screen after an unlock; a hook may add to the intent.
+    // The vault screen after an unlock. A pending request in the inbox is
+    // opened by the vault screen (Stage 5C1, D-087).
     private fun openMain() {
-        val next = Intent(this, MainActivity::class.java)
-        PvApp.of(this).afterUnlockHook?.invoke(this, next)
-        startActivity(next)
+        startActivity(Intent(this, MainActivity::class.java))
     }
 
     override fun onLockStateChanged(state: LockState) {

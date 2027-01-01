@@ -17,11 +17,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 // One WebRTC peer connection with one ordered data channel (Stage 5B,
-// docs/PHASE5B_DESIGN.md Section 4). The viewer creates the channel and
-// receives the payload; the owner answers and sends it. Signaling goes out
-// through the callbacks; the caller verifies and feeds the peer's messages
-// back in. Logs carry states, counts and candidate types, never SDP or
-// addresses.
+// docs/PHASE5B_DESIGN.md Section 4; Stage 5C1 framing in
+// docs/PHASE5C1_DESIGN.md Section 7.3). The recipient creates the channel
+// and receives the copy in binary frames; the owner answers and sends it.
+// Text frames are the control messages of 7.3, handed up as they are.
+// Signaling goes out through the callbacks; the caller verifies and feeds
+// the peer's messages back in. Logs carry states, counts and candidate
+// types, never SDP or addresses.
 class PeerSession(
     context: Context,
     iceServers: List<IceServerSpec>,
@@ -37,6 +39,10 @@ class PeerSession(
         fun onIceFailed()
         // The receiver's payload is complete: size and hash as received.
         fun onPayloadComplete(size: Long, sha256Hex: String)
+        // A text frame: one control message of Section 7.3, unparsed.
+        fun onControl(text: String)
+        // ICE went to disconnected or back to connected after the channel opened.
+        fun onIceDisconnected(disconnected: Boolean)
     }
 
     companion object {
@@ -67,8 +73,10 @@ class PeerSession(
     @Volatile var closed = false
         private set
 
-    // Receiving side.
+    // Receiving side. The bytes are kept only when the caller asked for them
+    // (the copy of Stage 5C1); the 5B measurement hashed them in flight.
     @Volatile private var expectedSize = -1L
+    private var kept: ByteArray? = null
     private val received = AtomicLong(0)
     private val digest = MessageDigest.getInstance("SHA-256")
     @Volatile private var receiveDone = false
@@ -94,6 +102,8 @@ class PeerSession(
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState) {
                 say("ice: ${s.name.lowercase()}")
                 if (s == PeerConnection.IceConnectionState.FAILED) events.onIceFailed()
+                if (s == PeerConnection.IceConnectionState.DISCONNECTED) events.onIceDisconnected(true)
+                if (s == PeerConnection.IceConnectionState.CONNECTED || s == PeerConnection.IceConnectionState.COMPLETED) events.onIceDisconnected(false)
             }
             override fun onIceConnectionReceivingChange(b: Boolean) {}
             override fun onIceGatheringChange(s: PeerConnection.IceGatheringState) {}
@@ -179,17 +189,39 @@ class PeerSession(
         }
     }
 
-    // Receiver: how many bytes and which hash to expect, from the answer.
-    fun expect(size: Long) {
+    // Receiver: how many bytes to expect, from the answer; keep collects
+    // them for takeReceived.
+    fun expect(size: Long, keep: Boolean = false) {
         expectedSize = size
+        if (keep && size in 1..(64L shl 20)) kept = ByteArray(size.toInt())
         if (size == 0L) finishReceive()
     }
 
+    // The collected bytes, once; null when not kept or not complete.
+    fun takeReceived(): ByteArray? {
+        val k = kept ?: return null
+        kept = null
+        return if (receiveDone && received.get() == k.size.toLong()) k else null
+    }
+
     private fun receive(b: DataChannel.Buffer) {
+        if (!b.binary) {
+            val bytes = ByteArray(b.data.remaining())
+            b.data.get(bytes)
+            events.onControl(String(bytes, Charsets.UTF_8).take(256))
+            return
+        }
         if (receiveDone) return
         if (firstByteAtMs < 0) firstByteAtMs = System.currentTimeMillis()
         val data = b.data
         val n = data.remaining()
+        val k = kept
+        if (k != null) {
+            val off = received.get()
+            val room = k.size - off
+            val take = if (room > 0) minOf(n.toLong(), room).toInt() else 0
+            if (take > 0) data.duplicate().get(k, off.toInt(), take)
+        }
         digest.update(data)
         val total = received.addAndGet(n.toLong())
         if (expectedSize >= 0 && total >= expectedSize) finishReceive()
@@ -223,6 +255,15 @@ class PeerSession(
         }
         return stalls
     }
+
+    // One control message as a text frame. False when the channel is gone.
+    fun sendControl(text: String): Boolean {
+        val dc = channel ?: return false
+        if (closed || dc.state() != DataChannel.State.OPEN) return false
+        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)), false))
+    }
+
+    val channelOpen: Boolean get() = !closed && channel?.state() == DataChannel.State.OPEN
 
     // Waits until the send queue is empty or the deadline passes.
     fun drain(timeoutMs: Long): Boolean {

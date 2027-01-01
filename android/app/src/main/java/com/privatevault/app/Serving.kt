@@ -14,28 +14,63 @@ import android.os.PowerManager
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
-// The owner's side of a wake (Stage 5B, docs/PHASE5B_DESIGN.md Section 10):
-// the FCM message handler and the foreground service that runs the serving
-// session. Logs carry priorities, timings and reason words; never the data.
+// The owner's side of a push (Stage 5C1, docs/PHASE5C1_DESIGN.md Sections
+// 8.1 and 8.5): the FCM handler that fills the inbox, and the foreground
+// service that runs an approved view session. Logs carry priorities, reason
+// words and id prefixes; never the data.
 
-// Who can sign for the owner while the vault is locked: the debug build's
-// serving key store. The benchmark and release builds have none.
-interface ServingKeyStore {
-    fun signer(): MessageSigner?
-    fun status(): String
-    fun issue(): String
-    fun clear(): String
-}
-
-class WakeReceiver : FirebaseMessagingService() {
+class RequestReceiver : FirebaseMessagingService() {
 
     companion object {
         const val TAG = "PrivateVault"
         private val UUID = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
         private val SID = Regex("^[0-9a-f]{32}$")
+
+        // The validation of 8.1, shared with the test. Returns a reason word
+        // when the message is dropped, null when it was taken.
+        fun handle(app: PvApp, context: Context, data: Map<String, String>): String? {
+            val type = data["type"] ?: ""
+            val session = app.accounts.session ?: return "signed out"
+            val me = session.userId.lowercase()
+            when (type) {
+                "view_request", "view_retry", "request_cancelled" -> {
+                    val request = (data["request"] ?: "").lowercase()
+                    val owner = (data["owner"] ?: "").lowercase()
+                    if (!UUID.matches(request) || !UUID.matches(owner)) return "malformed"
+                    if (owner != me) return "other account"
+                    if (type == "request_cancelled") {
+                        app.inbox.onCancelled(request)
+                        return null
+                    }
+                    val requester = (data["requester"] ?: "").lowercase()
+                    val sid = (data["sid"] ?: "").lowercase()
+                    if (!UUID.matches(requester) || !SID.matches(sid)) return "malformed"
+                    if (requester == me) return "self"
+                    if (type == "view_retry") {
+                        val s = ViewSessions.get(request)
+                        if (s == null || !s.retryable()) {
+                            Log.i(TAG, "push: retry for ${request.take(8)} has no session")
+                            // The recipient learns owner_unavailable from its retry timing out.
+                            return "no session"
+                        }
+                        s.retry(sid)
+                        ServeService.start(context, request)
+                        return null
+                    }
+                    val share = (data["share"] ?: "").lowercase()
+                    if (!UUID.matches(share)) return "malformed"
+                    return app.inbox.onPush(request, share, requester, sid, context)
+                }
+                "new_share" -> {
+                    val recipient = (data["recipient"] ?: "").lowercase()
+                    if (recipient != me) return "other account"
+                    app.onNewShare(context)
+                    return null
+                }
+                else -> return "unknown type"
+            }
+        }
     }
 
     override fun onNewToken(token: String) {
@@ -45,35 +80,10 @@ class WakeReceiver : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val received = System.currentTimeMillis()
         val age = if (message.sentTime > 0) received - message.sentTime else -1
-        val data = message.data
-        val type = data["type"] ?: ""
-        Log.i(TAG, "wake: priority ${message.priority} original ${message.originalPriority} age $age ms type ${type.take(16)}")
-        if (type != "wake") return
-        // FCM reserves the key "from": the caller is "viewer", the target "owner".
-        val from = (data["viewer"] ?: "").lowercase()
-        val to = (data["owner"] ?: "").lowercase()
-        val sid = (data["sid"] ?: "").lowercase()
-        if (!UUID.matches(from) || !UUID.matches(to) || !SID.matches(sid)) {
-            Log.i(TAG, "wake: dropped (malformed)")
-            return
-        }
-        val app = PvApp.of(this)
-        val session = app.accounts.session
-        if (session == null) {
-            Log.i(TAG, "wake: dropped (signed out)")
-            return
-        }
-        if (session.userId.lowercase() != to) {
-            Log.i(TAG, "wake: dropped (other account)")
-            return
-        }
-        if (from == to) {
-            Log.i(TAG, "wake: dropped (self)")
-            return
-        }
-        val info = WakeInfo(from, sid, received, message.priority, message.originalPriority, age)
-        app.wakeHook?.invoke(this, info)
-        ServeService.start(this, info)
+        val type = message.data["type"] ?: ""
+        Log.i(TAG, "push: priority ${message.priority} original ${message.originalPriority} age $age ms type ${type.take(20)}")
+        val dropped = handle(PvApp.of(this), this, message.data)
+        if (dropped != null) Log.i(TAG, "push: dropped ($dropped)")
     }
 }
 
@@ -84,67 +94,31 @@ class ServeService : Service() {
         const val CHANNEL_ID = "connections"
         const val NOTIFICATION_ID = 5801
         const val WAKE_LOCK_MS = 90_000L
-        const val INLINE_WAKE_LOCK_MS = 30_000L
-        const val START_WAIT_MS = 3_000L
-        private const val EXTRA_FROM = "from"
-        private const val EXTRA_SID = "sid"
-        private const val EXTRA_RECEIVED = "received"
-        private const val EXTRA_PRIORITY = "priority"
-        private const val EXTRA_ORIGINAL = "original"
-        private const val EXTRA_AGE = "age"
+        const val VIEW_WAKE_LOCK_MS = 6L * 60L * 1000L
+        private const val EXTRA_REQUEST = "request"
 
-        // The running session, for the lock listener.
-        @Volatile private var current: ServeSession? = null
-        // How the last start went: "started" or "refused"; the receiver waits for it.
-        @Volatile private var startState: String? = null
-        @Volatile private var startLatch = CountDownLatch(1)
+        @Volatile private var runningFor: String? = null
 
-        // Starts the foreground service for one wake. When the start is refused
-        // (a downgraded message has no background start exemption) the session
-        // runs inline on the caller's thread, within the window FCM gives it.
-        fun start(context: Context, info: WakeInfo) {
-            val app = PvApp.of(context)
-            startLatch = CountDownLatch(1)
-            startState = null
-            val intent = Intent(context, ServeService::class.java)
-                .putExtra(EXTRA_FROM, info.from).putExtra(EXTRA_SID, info.sid).putExtra(EXTRA_RECEIVED, info.receivedAtMs)
-                .putExtra(EXTRA_PRIORITY, info.priority).putExtra(EXTRA_ORIGINAL, info.originalPriority).putExtra(EXTRA_AGE, info.ageMs)
+        // Starts the service for one session (after Allow, or for a retry).
+        // When the foreground start is refused the session runs on a plain
+        // thread without the wake lock.
+        fun start(context: Context, requestId: String) {
+            if (runningFor == requestId) return
+            val intent = Intent(context, ServeService::class.java).putExtra(EXTRA_REQUEST, requestId)
             try {
                 context.startForegroundService(intent)
             } catch (e: Exception) {
-                Log.i(TAG, "serve: startForegroundService ${e.javaClass.simpleName}")
-                startState = "refused"
-            }
-            if (startState == null) startLatch.await(START_WAIT_MS, TimeUnit.MILLISECONDS)
-            if (startState != "refused") return
-            Log.i(TAG, "serve: foreground refused, inline")
-            info.fgs = "inline"
-            info.fgsAfterMs = System.currentTimeMillis() - info.receivedAtMs
-            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PrivateVault:serve")
-            lock.acquire(INLINE_WAKE_LOCK_MS)
-            try {
-                runSession(app, info)
-            } finally {
-                if (lock.isHeld) lock.release()
+                Log.i(TAG, "serve: startForegroundService ${e.javaClass.simpleName}, inline")
+                runInline(context, requestId)
             }
         }
 
-        private fun runSession(app: PvApp, info: WakeInfo): String {
-            val s = ServeSession(app, info, app.ownerSigner()) { Log.i(TAG, it) }
-            current = s
-            return try {
-                s.run()
-            } finally {
-                current = null
-            }
-        }
-
-        // The lock controller locked the vault: a session signed by the
-        // identity key cannot go on.
-        fun onVaultLocked() {
-            val s = current ?: return
-            if (s.signedByIdentity) s.cancel()
+        private fun runInline(context: Context, requestId: String) {
+            val s = ViewSessions.get(requestId) ?: return
+            runningFor = requestId
+            Thread({
+                try { s.serve() } finally { if (runningFor == requestId) runningFor = null }
+            }, "pv-serve").start()
         }
 
         fun ensureChannel(context: Context) {
@@ -167,18 +141,21 @@ class ServeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || running) {
-            if (intent != null) Log.i(TAG, "serve: busy, wake dropped")
+        val requestId = intent?.getStringExtra(EXTRA_REQUEST)
+        if (requestId == null || running) {
+            if (requestId != null) Log.i(TAG, "serve: busy, ${requestId.take(8)} ${if (runningFor == requestId) "already running" else "dropped"}")
             if (!running) stopSelf()
             return START_NOT_STICKY
         }
-        val info = WakeInfo(
-            intent.getStringExtra(EXTRA_FROM) ?: "", intent.getStringExtra(EXTRA_SID) ?: "", intent.getLongExtra(EXTRA_RECEIVED, System.currentTimeMillis()),
-            intent.getIntExtra(EXTRA_PRIORITY, 0), intent.getIntExtra(EXTRA_ORIGINAL, 0), intent.getLongExtra(EXTRA_AGE, -1)
-        )
+        val session = ViewSessions.get(requestId)
+        if (session == null) {
+            Log.i(TAG, "serve: no session for ${requestId.take(8)}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         ensureChannel(this)
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("PrivateVault is connecting")
+            .setContentTitle("PrivateVault is sharing a view")
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
             .build()
@@ -190,26 +167,26 @@ class ServeService : Service() {
             }
         } catch (e: Exception) {
             val refused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException
-            Log.i(TAG, "serve: startForeground ${e.javaClass.simpleName}${if (refused) " (not allowed)" else ""}")
-            startState = "refused"
-            startLatch.countDown()
+            Log.i(TAG, "serve: startForeground ${e.javaClass.simpleName}${if (refused) " (not allowed)" else ""}, inline")
             stopSelf()
+            runInline(this, requestId)
             return START_NOT_STICKY
         }
-        info.fgs = "started"
-        info.fgsAfterMs = System.currentTimeMillis() - info.receivedAtMs
-        Log.i(TAG, "serve: foreground started after ${info.fgsAfterMs} ms")
-        startState = "started"
-        startLatch.countDown()
         running = true
-        val app = PvApp.of(this)
+        runningFor = requestId
+        session.wakeLockExtender = {
+            wakeLock?.let { if (it.isHeld) it.release() }
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PrivateVault:view").also { it.acquire(VIEW_WAKE_LOCK_MS) }
+        }
         Thread({
             try {
-                runSession(app, info)
+                session.serve()
             } catch (e: Exception) {
                 Log.i(TAG, "serve: ${e.javaClass.simpleName}")
             } finally {
                 running = false
+                if (runningFor == requestId) runningFor = null
                 stopSelf()
             }
         }, "pv-serve").start()
@@ -218,7 +195,7 @@ class ServeService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.i(TAG, "serve: foreground time limit, stopping")
-        current?.cancel()
+        runningFor?.let { ViewSessions.get(it)?.cancel("stopped") }
         stopSelf()
     }
 
@@ -226,18 +203,5 @@ class ServeService : Service() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
-    }
-}
-
-// Lines for the serve_status action: the serving key state and the record
-// of past wakes.
-object ServeStatus {
-    fun lines(app: PvApp): List<String> {
-        val out = ArrayList<String>()
-        out.add("serving key: " + (app.servingKeys?.status() ?: "not available in this build"))
-        val log = ServeLog.read(app)
-        out.add("serve log: ${log.size} records")
-        out.addAll(log)
-        return out
     }
 }

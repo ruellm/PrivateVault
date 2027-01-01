@@ -13,6 +13,7 @@ add_library(vault_core STATIC
     src/segment.cpp
     src/audio_queue.cpp
     src/identity.cpp
+    src/record.cpp
 )
 
 target_include_directories(vault_core

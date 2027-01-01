@@ -340,6 +340,14 @@ int vault_write_envelope3(pv_vault* v, const pv_envelope3_params* p, const uint8
     return write_key_file(v->dir, env);
 }
 
+constexpr const char* kObjectSuffix = ".pvo";
+constexpr const char* kPartialSuffix = ".pvo.partial";
+
+bool ends_with(const std::string& s, const char* suffix) {
+    size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
 int vault_destroy_files(const std::string& dir) {
     bool is_dir = false;
     int rc = fs::dir_exists(dir, &is_dir);
@@ -377,13 +385,20 @@ int vault_destroy_files(const std::string& dir) {
     if (rc != PV_OK) {
         return rc;
     }
-    rc = remove_if_present(fs::join(dir, kIdentityFileName));
+    // Every record beside the key file: identity.pvo, shares.pvo, their
+    // partials, and any other *.pvo a later phase adds (Phase 5C1).
+    std::vector<std::string> names;
+    rc = fs::list_dir(dir, names);
     if (rc != PV_OK) {
         return rc;
     }
-    rc = remove_if_present(fs::join(dir, kIdentityPartialName));
-    if (rc != PV_OK) {
-        return rc;
+    for (const std::string& n : names) {
+        if (ends_with(n, kObjectSuffix) || ends_with(n, kPartialSuffix)) {
+            rc = remove_if_present(fs::join(dir, n));
+            if (rc != PV_OK) {
+                return rc;
+            }
+        }
     }
     rc = fs::remove_dir(dir);
     return rc == PV_ERR_NOT_FOUND ? PV_OK : rc;

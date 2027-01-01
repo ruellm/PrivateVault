@@ -51,9 +51,9 @@ class ScriptActivity : Activity() {
                         lock.idleTimeoutMs = n.substringAfter('=').toLong()
                         Log.i(TAG, "script: idle timeout ${lock.idleTimeoutMs} ms")
                     }
-                    // Stage 5B: the owner's record of past wakes needs no vault.
-                    n == "serve_status" -> for (l in ServeStatus.lines(PvApp.of(this))) Log.i(TAG, l)
-                    n == "serve_log_clear" -> { ServeLog.clear(this); Log.i(TAG, "serve log: cleared") }
+                    // Stage 5C1: the owner's result lines need no vault.
+                    n == "view_log" -> { val lines = ViewLog.read(this); if (lines.isEmpty()) Log.i(TAG, "view log: empty") else for (l in lines) Log.i(TAG, l) }
+                    n == "view_log_clear" -> { ViewLog.clear(this); Log.i(TAG, "view log: cleared") }
                     // Measurements that need no vault may run before the unlock.
                     n == "kdf_bench" -> Diagnostics.kdfBench { Log.i(TAG, it) }
                     n == "hmac_probe" -> Diagnostics.hmacProbe(this) { Log.i(TAG, it) }

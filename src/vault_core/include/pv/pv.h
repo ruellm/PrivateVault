@@ -609,6 +609,22 @@ int pv_identity_store(pv_vault* v, const uint8_t* public_key, const uint8_t* sec
 int pv_identity_load(pv_vault* v, uint8_t* public_out, uint8_t* secret_out);
 int pv_identity_exists(pv_vault* v, int* out_exists);
 
+// Named encrypted records beside vault.key (Phase 5C1, docs/PHASE5C1_DESIGN.md
+// Section 9): the file dir/<name>.pvo, a version 1 object under the VMK whose
+// plaintext is the caller's bytes. name is 1 to 32 characters of a-z, 0-9
+// and underscore; the identity record name is refused here. store replaces
+// an existing record through <name>.pvo.partial and a rename; len is at most
+// PV_RECORD_MAX_BYTES. load decrypts into buf; when the plaintext is longer
+// than cap it returns PV_ERR_BUFFER_TOO_SMALL, and len_out gets the length
+// either way; a missing file gives PV_ERR_NOT_FOUND. remove deletes the file
+// and its partial; a missing record is PV_OK. pv_vault_destroy_files removes
+// every *.pvo and *.pvo.partial beside vault.key.
+#define PV_RECORD_NAME_MAX 32
+#define PV_RECORD_MAX_BYTES (1u << 20)
+int pv_vault_record_store(pv_vault* v, const char* name, const uint8_t* data, size_t len);
+int pv_vault_record_load(pv_vault* v, const char* name, uint8_t* buf, size_t cap, size_t* len_out);
+int pv_vault_record_remove(pv_vault* v, const char* name);
+
 #ifdef __cplusplus
 }
 #endif

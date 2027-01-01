@@ -145,6 +145,28 @@ class Vault private constructor(val dir: File, private var handle: Long) {
         pk
     }
 
+    // Phase 5C1: named records beside vault.key (docs/PHASE5C1_DESIGN.md
+    // Section 9). The bytes cross the bridge as arrays; callers zero them.
+
+    fun recordStore(name: String, data: ByteArray) = withHandle("record store") { h ->
+        val rc = NativeBridge.nativeRecordStore(h, name, data)
+        if (rc != NativeBridge.OK) throw CoreException(rc, "record store", NativeBridge.nativeLastOsError())
+    }
+
+    // The record bytes, or null when there is none.
+    fun recordLoad(name: String): ByteArray? = withHandle("record load") { h ->
+        val status = IntArray(1)
+        val out = NativeBridge.nativeRecordLoad(h, name, status)
+        if (status[0] == NativeBridge.ERR_NOT_FOUND) return@withHandle null
+        if (status[0] != NativeBridge.OK || out == null) throw CoreException(status[0], "record load")
+        out
+    }
+
+    fun recordRemove(name: String) = withHandle("record remove") { h ->
+        val rc = NativeBridge.nativeRecordRemove(h, name)
+        if (rc != NativeBridge.OK) throw CoreException(rc, "record remove", NativeBridge.nativeLastOsError())
+    }
+
     // Phase 3B: viewer support.
 
     class ObjectEntry(val id: ByteArray, val size: Long, val mtime: Long) {

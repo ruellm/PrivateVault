@@ -37,9 +37,8 @@ class MainActivity : Activity(), LockController.Listener {
     private val provider: KeystoreKeyProvider get() = vaults.provider
     private val lock: LockController get() = PvApp.of(this).lock
     private var started = false
-    // Phase 5B: settings for the next connect action.
-    @Volatile private var forceRelay = false
-    @Volatile private var payloadBytes = Sessions.DEFAULT_PAYLOAD
+    // Stage 5C1: how long a scripted view stays open.
+    @Volatile private var viewHoldMs = 3000L
 
     // Public test seed; the same stream the host tests use.
     private val seed = "PRIVATEVAULT TEST ONLY SEED 0001".toByteArray(Charsets.US_ASCII)
@@ -96,6 +95,8 @@ class MainActivity : Activity(), LockController.Listener {
         val accounts = PvApp.of(this).accounts
         val accountLabel = if (accounts.signedIn) "Account" + (PvApp.of(this).profiles.own?.let { " (@${it.handle})" } ?: "") else "Sign in with Google"
         button(accountLabel) { account() }
+        button("Shared by me") { main.post { startActivity(Intent(this, SharesActivity::class.java)) } }
+        button("Shared with me") { main.post { startActivity(Intent(this, InboxActivity::class.java)) } }
         button("Lock") { lock.lock("manual") }
         button("Change PIN") { main.post { startActivity(Intent(this, LockActivity::class.java).putExtra(LockActivity.EXTRA_MODE, LockActivity.MODE_CHANGE)) } }
         button("Erase vault") { main.post { startActivity(Intent(this, LockActivity::class.java).putExtra(LockActivity.EXTRA_MODE, LockActivity.MODE_ERASE)) } }
@@ -117,6 +118,9 @@ class MainActivity : Activity(), LockController.Listener {
         )
         say(lock.describeKey())
         say("objects in vault: ${vaults.vault?.listObjectIds()?.size ?: -1}")
+        // Stage 5C1 (8.6, 8.1): pending revokes and pending requests.
+        PvApp.of(this).shares.flushLater()
+        PvApp.of(this).inbox.fetchLater()
         handleScriptedActions(intent)
     }
 
@@ -175,7 +179,7 @@ class MainActivity : Activity(), LockController.Listener {
                 name.startsWith("delete_video=") -> { { deleteVideo(name.substringAfter('=')) } }
                 name == "sweep" -> { { say("sweep: ${VideoItems.sweep(requireVault()).line()}") } }
                 // Phase 3F: the readback gate and the A/V sync probe, debug variant only.
-                name.startsWith("readback=") || name.startsWith("av_sync=") || name.startsWith("share_copy_trial") || name == "approval_trial" -> { {
+                name.startsWith("readback=") || name.startsWith("av_sync=") -> { {
                     val action = VideoProbes.vaultAction
                     if (action == null) say("$name: not available in this build") else action(name, requireVault(), ::say)
                 } }
@@ -183,15 +187,22 @@ class MainActivity : Activity(), LockController.Listener {
                 name == "account_status" -> ::accountStatus
                 name.startsWith("handle_check=") -> { { handleCheck(name.substringAfter('=')) } }
                 name.startsWith("find=") -> { { findUser(name.substringAfter('=')) } }
-                // Phase 5B: the connection to another user, its settings, the
-                // owner's serving key and log, the push registration.
-                name == "force_relay=1" -> { { forceRelay = true; say("connect: relay forced for the next connect") } }
-                name.startsWith("payload_mb=") -> { { payloadBytes = name.substringAfter('=').toLong() shl 20; say("connect: payload $payloadBytes bytes for the next connect") } }
-                name.startsWith("connect=") -> { { connect(name.substringAfter('=')) } }
-                name == "serve_status" -> { { for (l in ServeStatus.lines(PvApp.of(this))) say(l) } }
-                name == "serve_log_clear" -> { { ServeLog.clear(this); say("serve log: cleared") } }
-                name == "serve_key_issue" -> { { say("serving key: " + (PvApp.of(this).servingKeys?.issue() ?: "not available in this build")) } }
-                name == "serve_key_clear" -> { { say("serving key: " + (PvApp.of(this).servingKeys?.clear() ?: "not available in this build")) } }
+                // Stage 5C1 (docs/PHASE5C1_DESIGN.md Section 12): sharing, the
+                // recipient's request and view, the records, the push registration.
+                name.startsWith("share=") -> { { shareAction(name.substringAfter('=')) } }
+                name == "shares" -> ::sharesAction
+                name == "inbox" -> ::inboxAction
+                name.startsWith("contact=") -> { { contactAction(name.substringAfter('=')) } }
+                name.startsWith("view=") -> { { viewAction(name.substringAfter('='), false) } }
+                name.startsWith("view_hold_ms=") -> { { viewHoldMs = name.substringAfter('=').toLong(); say("view: hold $viewHoldMs ms") } }
+                name.startsWith("view_badsig=") -> { { viewAction(name.substringAfter('='), true) } }
+                name.startsWith("revoke=") -> { { revokeAction(name.substringAfter('=')) } }
+                name == "revoke_all" -> { { say("revoke_all: ${PvApp.of(this).shares.revokeAllBestEffort("script")}") } }
+                name.startsWith("requests=") -> { { requestsAction(name.substringAfter('=')) } }
+                name == "view_log" -> { { val lines = ViewLog.read(this); if (lines.isEmpty()) say("view log: empty") else for (l in lines) say(l) } }
+                name == "view_log_clear" -> { { ViewLog.clear(this); say("view log: cleared") } }
+                name.startsWith("approve=") -> { { ApprovalScript.pending = name.substringAfter('='); say("approve: next request gets ${name.substringAfter('=')}") } }
+                name == "pending" -> ::pendingAction
                 name == "device_register" -> { { PvApp.of(this).devices.register(force = true); say("device: registration requested") } }
                 name == "notify_permission" -> { { requestNotifications() } }
                 else -> { { say("unknown action $name") } }
@@ -279,6 +290,10 @@ class MainActivity : Activity(), LockController.Listener {
             val pk = app.identityKeys.ensure()
             val own = app.profiles.refreshOwn()
             if (own != null && app.profiles.publishKey(pk)) say("account: key published")
+            if (!app.shareRecord.isLoaded && !app.shareRecord.load()) {
+                say("account: no share record, revoke_all ${app.shares.revokeAllBestEffort("sign-in")}")
+                app.shareRecord.storeEmpty()
+            }
             // Phase 5B: the push token for this install, and the notification
             // permission the serving service needs for its notice.
             app.devices.register(force = true)
@@ -307,23 +322,124 @@ class MainActivity : Activity(), LockController.Listener {
         }
     }
 
-    // Phase 5B: one connection to the user behind the handle (docs/PHASE5B_DESIGN.md
-    // Section 13). The result line is the measurement record.
-    private fun connect(handle: String) {
+    // Stage 5C1 scripted actions (Section 12). Lines carry id prefixes and
+    // handles only.
+    private fun shareAction(arg: String) {
         val app = PvApp.of(this)
+        val handle = arg.substringBefore(':')
+        val hex = if (arg.contains(':')) arg.substringAfter(':') else newestPhotoHex()
+        if (hex == null) {
+            say("share: no photo in the vault")
+            return
+        }
+        try {
+            val c = app.shares.create(handle, hex)
+            say("share: ${c.shareId.take(8)} of ${hex.take(8)} to @${c.recipientHandle} contact ${c.contactState}${if (c.contactNew) " new" else ""}")
+        } catch (e: Shares.Refused) {
+            say("share: refused ${e.word}")
+        } catch (e: Shares.KeyChanged) {
+            say("share: key of @${e.handle} changed, accepting")
+            val c = app.shares.create(handle, hex, acceptNewKey = true)
+            say("share: ${c.shareId.take(8)} of ${hex.take(8)} to @${c.recipientHandle} contact ${c.contactState}")
+        }
+    }
+
+    private fun newestPhotoHex(): String? {
+        val v = requireVault()
+        for (e in v.listObjects()) if (VideoItems.classify(v, e.id) is VideoItems.Kind.Photo) return e.hex
+        return null
+    }
+
+    private fun sharesAction() {
+        val app = PvApp.of(this)
+        val rows = app.accounts.withSession { app.accountService.myShares(it) }
+        say("shares: ${rows.size}")
+        for (r in rows) {
+            say("  ${r.shareId.take(8)} to @${r.recipientHandle} asked ${r.asked} viewed ${r.viewed}" +
+                (if (r.viewingNow) " viewing" else "") + (if (r.revokedAt != null) " revoked" else "") +
+                (if (app.shareRecord.share(r.shareId) == null) " (not on this phone)" else ""))
+        }
+    }
+
+    private fun inboxAction() {
+        val app = PvApp.of(this)
+        val contacts = app.accounts.withSession { app.accountService.myContacts(it) }
+        val shares = app.accounts.withSession { app.accountService.sharedWithMe(it) }
+        say("inbox: ${contacts.size} contacts, ${shares.size} shares")
+        for (c in contacts) say("  contact @${c.otherHandle} ${c.state}${if (c.requestedByMe) " (asked by me)" else ""}")
+        for (s in shares) {
+            say("  share ${s.shareId.take(8)} from @${s.ownerHandle}")
+            val k = s.ownerKey
+            if (k != null && app.shareRecord.contact(s.ownerId) == null) app.shareRecord.putContact(s.ownerId, s.ownerHandle, k)
+        }
+    }
+
+    private fun contactAction(arg: String) {
+        val app = PvApp.of(this)
+        val action = arg.substringBefore(':')
+        val handle = arg.substringAfter(':')
         val p = app.profiles.find(handle)
         if (p == null) {
-            say("connect: no such user")
+            say("contact: no such user")
             return
         }
-        if (p.identityPublicKey == null) {
-            say("connect: the user has no key")
+        try {
+            val word = if (action == "block") app.shares.block(p.userId) else app.shares.answerContact(p.userId, action)
+            say("contact: $action @${p.handle} $word")
+        } catch (e: Shares.Refused) {
+            say("contact: $action @${p.handle} refused ${e.word}")
+        }
+    }
+
+    // The request and view of one share; waits for the outcome (up to the
+    // missed limit plus the view).
+    private fun viewAction(prefix: String, badSignature: Boolean) {
+        val app = PvApp.of(this)
+        val rows = app.accounts.withSession { app.accountService.sharedWithMe(it) }
+        val m = rows.filter { it.shareId.startsWith(prefix.lowercase()) }
+        if (m.size != 1) {
+            say("view: ${if (m.isEmpty()) "no share" else "ambiguous prefix"} $prefix")
             return
         }
-        val relay = forceRelay
-        forceRelay = false
-        say("connect: to @${p.handle}, relay ${if (relay) "forced" else "if needed"}, payload $payloadBytes bytes")
-        say(ConnectSession(app, p, relay, payloadBytes, ::say).run())
+        ViewBridge.results.clear()
+        val i = Intent(this, RequestActivity::class.java)
+            .putExtra(RequestActivity.EXTRA_SHARE, m[0].shareId)
+            .putExtra(RequestActivity.EXTRA_SCRIPTED, true)
+            .putExtra(RequestActivity.EXTRA_HOLD_MS, viewHoldMs)
+            .putExtra(RequestActivity.EXTRA_BADSIG, badSignature)
+        main.post { startActivity(i) }
+        val outcome = ViewBridge.results.poll(Sessions.VIEW_LIMIT_MS + Sessions.VIEW_LIMIT_MS + 60_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        say("view: ${m[0].shareId.take(8)} outcome ${outcome ?: "timeout"}")
+    }
+
+    private fun shareIdByPrefix(prefix: String): String? {
+        val app = PvApp.of(this)
+        app.shareRecord.findByPrefix(prefix)?.let { return it.id }
+        val m = app.accounts.withSession { app.accountService.myShares(it) }.filter { it.shareId.startsWith(prefix.lowercase()) }
+        return if (m.size == 1) m[0].shareId else null
+    }
+
+    private fun revokeAction(prefix: String) {
+        val id = shareIdByPrefix(prefix) ?: return say("revoke: no share $prefix")
+        val ok = PvApp.of(this).shares.revoke(id)
+        say("revoke: ${id.take(8)} ${if (ok) "done" else "pending"}")
+    }
+
+    private fun requestsAction(prefix: String) {
+        val app = PvApp.of(this)
+        val id = shareIdByPrefix(prefix) ?: return say("requests: no share $prefix")
+        val rows = app.accounts.withSession { app.accountService.myRequests(it, id) }
+        say("requests: ${id.take(8)} ${rows.size}")
+        for (r in rows) say("  ${r.id.take(8)} ${ShareDetailActivity.describe(r)}")
+    }
+
+    private fun pendingAction() {
+        val app = PvApp.of(this)
+        app.inbox.fetch()
+        val all = app.inbox.all()
+        say("pending: ${all.size}")
+        for (p in all) say("  ${p.id.take(8)} share ${p.shareId.take(8)} sid ${p.sid.take(8)}${if (p.shown) " shown" else ""}")
+        main.post { app.showApprovalIfPossible() }
     }
 
     private fun accountStatus() {
@@ -369,6 +485,8 @@ class MainActivity : Activity(), LockController.Listener {
             say("delete_object: bad id")
             return
         }
+        val revoked = PvApp.of(this).shares.revokeForObject(hex)
+        if (revoked > 0) say("delete_object $hex: $revoked shares revoked")
         val rc = requireVault().deleteObject(NativeBridge.fromHex(hex))
         say("delete_object $hex: ${NativeBridge.errorName(rc)}")
     }

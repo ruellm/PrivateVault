@@ -42,12 +42,9 @@ interface SignalingService {
 }
 
 object Topics {
-    // pair:<smaller id>:<larger id>, string order of the two UUIDs.
-    fun pair(a: String, b: String): String {
-        val x = a.lowercase()
-        val y = b.lowercase()
-        return if (x < y) "pair:$x:$y" else "pair:$y:$x"
-    }
+    // view:<request id> (Stage 5C1, D-076): one topic per request, open to
+    // its owner and requester while the request is pending, allowed or viewed.
+    fun view(requestId: String): String = "view:" + requestId.lowercase()
 }
 
 // The Phoenix protocol as Realtime speaks it, over an OkHttp WebSocket. The

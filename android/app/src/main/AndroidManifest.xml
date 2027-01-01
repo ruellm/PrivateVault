@@ -28,6 +28,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Stage 5C1: the recipient viewer hides other apps' overlays while a
+         copy is on screen (Window.setHideOverlayWindows, Android 12 and
+         later). A normal permission, granted at install. -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
 
     <application
         android:name=".PvApp"
@@ -72,14 +76,39 @@
             android:name=".AccountActivity"
             android:exported="false" />
 
-        <!-- Phase 5B: the serving session after a wake, and the FCM handler.
-             Neither is exported; FCM reaches the handler through Play services. -->
+        <!-- Stage 5C1 (docs/PHASE5C1_DESIGN.md Section 11): sharing screens,
+             none exported. -->
+        <activity
+            android:name=".ApprovalActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ShareActivity"
+            android:exported="false" />
+        <activity
+            android:name=".SharesActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ShareDetailActivity"
+            android:exported="false" />
+        <activity
+            android:name=".InboxActivity"
+            android:exported="false" />
+        <activity
+            android:name=".RequestActivity"
+            android:exported="false" />
+        <activity
+            android:name=".RecipientViewerActivity"
+            android:exported="false" />
+
+        <!-- Phase 5B, Stage 5C1: the serving session after an allowed request,
+             and the FCM handler. Neither is exported; FCM reaches the handler
+             through Play services. -->
         <service
             android:name=".ServeService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
-            android:name=".WakeReceiver"
+            android:name=".RequestReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />

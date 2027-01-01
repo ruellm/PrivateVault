@@ -54,6 +54,7 @@ object NativeBridge {
     const val IDENTITY_PUBLIC_BYTES = 32
     const val IDENTITY_SIGNATURE_BYTES = 64
     const val IDENTITY_SECRET_BYTES = 64
+    const val RECORD_MAX_BYTES = 1 shl 20
     const val SEGMENT_MAX_AUDIO_SAMPLES_PER_FRAGMENT = 512
     const val SEGMENT_AUDIO_STAGE_BYTES = 512L shl 10
     const val SEGMENT_AUDIO_FRAME = 1024
@@ -199,11 +200,15 @@ object NativeBridge {
     external fun nativeIdentitySign(key: Long, msg: ByteArray, sigOut: ByteArray): Int
     external fun nativeIdentityVerify(publicKey: ByteArray, msg: ByteArray, sig: ByteArray): Int
     external fun nativeIdentityFree(key: Long)
-    // Phase 5B serving key (docs/PHASE5B_DESIGN.md Section 11): a fresh key
-    // pair into Java buffers, and a secret key back into guarded memory as a
-    // handle for nativeIdentitySign. Not used for the identity key.
-    external fun nativeIdentityKeypair(publicOut: ByteArray, secretOut: ByteArray): Int
-    external fun nativeIdentityAdopt(secret: ByteArray, keyOut: LongArray): Int
+    // Phase 5C1 session key (docs/PHASE5C1_DESIGN.md Section 8.4): a fresh
+    // key pair whose secret stays in guarded memory as a handle for
+    // nativeIdentitySign, given back to nativeIdentityFree. Not the identity key.
+    external fun nativeSessionKeypair(publicOut: ByteArray, keyOut: LongArray): Int
+    // Phase 5C1 named records beside vault.key (Section 9). Load returns the
+    // bytes or null with the status in statusOut[0]; the caller zeroes them.
+    external fun nativeRecordStore(handle: Long, name: String, data: ByteArray): Int
+    external fun nativeRecordLoad(handle: Long, name: String, statusOut: IntArray): ByteArray?
+    external fun nativeRecordRemove(handle: Long, name: String): Int
 
     // Phase 3C video index (docs/PHASE3C_DESIGN.md Section 4.4). The header is a
     // LongArray of 13: [version, header_len, video_codec, rotation, width, height,

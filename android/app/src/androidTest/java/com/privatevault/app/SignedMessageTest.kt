@@ -11,17 +11,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 // A signer over a fresh Ed25519 key pair made through the core, with no vault
-// behind it. The secret lives in guarded native memory like the identity key.
+// behind it: the session key path of Stage 5C1 (D-079). The secret lives in
+// guarded native memory like the identity key.
 class TestSigner(override val cert: JSONObject? = null) : MessageSigner {
     override val publicKey = ByteArray(NativeBridge.IDENTITY_PUBLIC_BYTES)
     private val handle: Long
 
     init {
-        val secret = ByteArray(NativeBridge.IDENTITY_SECRET_BYTES)
-        assertEquals(NativeBridge.OK, NativeBridge.nativeIdentityKeypair(publicKey, secret))
         val out = LongArray(1)
-        assertEquals(NativeBridge.OK, NativeBridge.nativeIdentityAdopt(secret, out))
-        secret.fill(0)
+        assertEquals(NativeBridge.OK, NativeBridge.nativeSessionKeypair(publicKey, out))
         handle = out[0]
     }
 
@@ -34,15 +32,17 @@ class TestSigner(override val cert: JSONObject? = null) : MessageSigner {
     fun free() = NativeBridge.nativeIdentityFree(handle)
 }
 
-// T2: signed signaling messages (docs/PHASE5B_DESIGN.md Section 6) and the
-// serving key certificate (Section 11), checked with fresh keys and a fixed
-// clock. Every refusal is matched on its reason word.
+// T2: signed signaling messages (docs/PHASE5B_DESIGN.md Section 6), the
+// session key certificate pv-cert-2 and the request signature pv-req-1
+// (docs/PHASE5C1_DESIGN.md Sections 8.4 and 6.2), checked with fresh keys
+// and a fixed clock. Every refusal is matched on its reason word.
 @RunWith(AndroidJUnit4::class)
 class SignedMessageTest {
     private val viewer = "11111111-1111-4111-8111-111111111111"
     private val owner = "22222222-2222-4222-8222-222222222222"
     private val sid = "0123456789abcdef0123456789abcdef"
     private val now = 1_700_000_000_000L
+    private val request = "33333333-3333-4333-8333-333333333333"
     private lateinit var ownerKey: TestSigner
     private lateinit var viewerKey: TestSigner
     private val freed = ArrayList<TestSigner>()
@@ -61,7 +61,7 @@ class SignedMessageTest {
     }
 
     // The viewer checks what the owner sent.
-    private fun viewerSide() = MessageVerifier(viewer, owner, sid, ownerKey.publicKey)
+    private fun viewerSide() = MessageVerifier(viewer, owner, sid, ownerKey.publicKey, request)
 
     private fun fromOwner(signer: MessageSigner = ownerKey, n: Long = 1, type: String = "ready", to: String = viewer, from: String = owner,
                           msid: String = sid, ts: Long = now, body: JSONObject = JSONObject()) =
@@ -158,14 +158,14 @@ class SignedMessageTest {
 
     @Test
     fun noPeerKeyRefusesEverySignedMessage() {
-        val ver = MessageVerifier(viewer, owner, sid, null)
+        val ver = MessageVerifier(viewer, owner, sid, null, request)
         rejected(ver.check(fromOwner(), now), "no key")
     }
 
     @Test
     fun certifiedServingKeySignsForTheOwner() {
         val serving = TestSigner().also { freed.add(it) }
-        val cert = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now - 1000, now + 3_600_000L)
+        val cert = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now - 1000, now + 3_600_000L, request)
         val certified = TestSigner(cert).also { freed.add(it) }
         // The certificate names the serving key, so the signer must be that key:
         // rebuild the message with the serving key and the certificate.
@@ -190,17 +190,40 @@ class SignedMessageTest {
             override fun sign(message: ByteArray) = serving.sign(message)
             override val cert get() = c
         } }
-        val expired = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now - 7_200_000L, now - 1)
+        val expired = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now - 7_200_000L, now - 1, request)
         rejected(viewerSide().check(SignedMessages.build(signer(expired), owner, viewer, sid, 1, "ready", JSONObject(), now), now), "bad certificate")
-        assertNull(SignedMessages.certKey(expired, owner, ownerKey.publicKey, now))
+        assertNull(SignedMessages.certKey(expired, owner, ownerKey.publicKey, now, request))
         // Signed by a key that is not the owner's.
-        val forged = SignedMessages.buildCert(viewerKey, owner, serving.publicKey, now - 1000, now + 3_600_000L)
+        val forged = SignedMessages.buildCert(viewerKey, owner, serving.publicKey, now - 1000, now + 3_600_000L, request)
         rejected(viewerSide().check(SignedMessages.build(signer(forged), owner, viewer, sid, 1, "ready", JSONObject(), now), now), "bad certificate")
         // For another owner.
-        val otherOwner = SignedMessages.buildCert(ownerKey, viewer, serving.publicKey, now - 1000, now + 3_600_000L)
+        val otherOwner = SignedMessages.buildCert(ownerKey, viewer, serving.publicKey, now - 1000, now + 3_600_000L, request)
         rejected(viewerSide().check(SignedMessages.build(signer(otherOwner), owner, viewer, sid, 1, "ready", JSONObject(), now), now), "bad certificate")
         // A valid one, at a time before it was issued.
-        val early = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now + 120_000L, now + 3_600_000L)
+        val early = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now + 120_000L, now + 3_600_000L, request)
         rejected(viewerSide().check(SignedMessages.build(signer(early), owner, viewer, sid, 1, "ready", JSONObject(), now), now), "bad certificate")
+        // For another request (pv-cert-2 names the request, D-079).
+        val otherRequest = SignedMessages.buildCert(ownerKey, owner, serving.publicKey, now - 1000, now + 3_600_000L, "44444444-4444-4444-8444-444444444444")
+        rejected(viewerSide().check(SignedMessages.build(signer(otherRequest), owner, viewer, sid, 1, "ready", JSONObject(), now), now), "bad certificate")
+        assertNull(SignedMessages.certKey(otherRequest, owner, ownerKey.publicKey, now, request))
+        // The certificate version is part of the signed text: a pv-cert-1
+        // style certificate without the request does not verify.
+        val noRequest = JSONObject(otherRequest.toString()).put("req", request)
+        assertNull(SignedMessages.certKey(noRequest, owner, ownerKey.publicKey, now, request))
+    }
+
+    // The request signature (6.2): owner checks it under the requester's key.
+    @Test
+    fun requestSignatureBindsShareRequesterSidAndTime() {
+        val share = "55555555-5555-4555-8555-555555555555"
+        val sig = SignedMessages.signRequest(viewerKey, share, viewer, sid, now)
+        assertTrue(SignedMessages.verifyRequest(viewerKey.publicKey, share, viewer, sid, now, sig))
+        assertTrue(!SignedMessages.verifyRequest(ownerKey.publicKey, share, viewer, sid, now, sig))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, request, viewer, sid, now, sig))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, share, owner, sid, now, sig))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, share, viewer, "0".repeat(32), now, sig))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, share, viewer, sid, now + 1, sig))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, share, viewer, sid, now, "not base64!"))
+        assertTrue(!SignedMessages.verifyRequest(viewerKey.publicKey, share, viewer, sid, now, ""))
     }
 }

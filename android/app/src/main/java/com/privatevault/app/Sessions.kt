@@ -2,20 +2,23 @@ package com.privatevault.app
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONException
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 import org.webrtc.SessionDescription
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-// The two sides of one connection (Stage 5B, docs/PHASE5B_DESIGN.md
-// Sections 6, 10, 13). Every callback from the signaling socket and from
-// WebRTC becomes an event on one queue, drained by the thread that runs the
-// session, so the verifier and the peer connection are touched from one
-// thread. Result lines carry timings, reason words and candidate types.
+// The two sides of one approved view (Stage 5C1, docs/PHASE5C1_DESIGN.md
+// Sections 7, 8.5 and 10), over the 5B signaling and channel. Every callback
+// from the socket and from WebRTC becomes an event on one queue, drained by
+// the thread that runs the session, so the verifier and the peer connection
+// are touched from one thread. Result lines carry timings, reason words,
+// candidate types and id prefixes.
 
 private sealed class Ev {
     class Msg(val m: JSONObject) : Ev()
@@ -25,8 +28,15 @@ private sealed class Ev {
     object ChannelOpen : Ev()
     object ChannelClosed : Ev()
     object IceFailed : Ev()
+    class IceDisconnected(val disconnected: Boolean) : Ev()
     class PayloadDone(val size: Long, val hash: String) : Ev()
-    object Cancelled : Ev()
+    class Control(val text: String) : Ev()
+    // The owner was told to stop: stopped, revoked.
+    class Cancelled(val reason: String) : Ev()
+    // A retry push with a new signaling session.
+    class Retry(val sid: String) : Ev()
+    // The recipient's screen sends opened or closed.
+    class Send(val text: String) : Ev()
 }
 
 private class EventQueue : SignalingListener, PeerSession.Events {
@@ -38,9 +48,9 @@ private class EventQueue : SignalingListener, PeerSession.Events {
     override fun onChannelOpen() { q.add(Ev.ChannelOpen) }
     override fun onChannelClosed() { q.add(Ev.ChannelClosed) }
     override fun onIceFailed() { q.add(Ev.IceFailed) }
+    override fun onIceDisconnected(disconnected: Boolean) { q.add(Ev.IceDisconnected(disconnected)) }
     override fun onPayloadComplete(size: Long, sha256Hex: String) { q.add(Ev.PayloadDone(size, sha256Hex)) }
-
-    fun cancel() { q.add(Ev.Cancelled) }
+    override fun onControl(text: String) { q.add(Ev.Control(text)) }
 
     fun poll(deadlineMs: Long): Ev? {
         val wait = deadlineMs - System.currentTimeMillis()
@@ -51,12 +61,18 @@ private class EventQueue : SignalingListener, PeerSession.Events {
 
 object Sessions {
     const val TAG = "PrivateVault"
-    const val READY_WAIT_MS = 20_000L
+    const val READY_REPEAT_MS = 2_000L
+    const val READY_WAIT_MS = 30_000L
     const val CHANNEL_WAIT_MS = 20_000L
+    const val OPEN_WAIT_MS = 30_000L
     const val PAYLOAD_WAIT_MS = 120_000L
-    const val SERVE_IDLE_MS = 60_000L
-    const val DEFAULT_PAYLOAD = 1L shl 20
-    const val MAX_PAYLOAD = 5L shl 20
+    const val VIEW_LIMIT_MS = 5L * 60L * 1000L
+    const val RETRY_WINDOW_MS = 2L * 60L * 1000L
+    const val SESSION_LIFE_MS = 10L * 60L * 1000L
+    const val LOSS_GRACE_MS = 15_000L
+    const val POLL_MS = 5_000L
+    const val REPUSH_AT_MS = 12_000L
+    const val MAX_REJOINS = 3
 
     fun newSid(): String = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
 
@@ -69,6 +85,20 @@ object Sessions {
         if (cand.isEmpty()) return null
         return IceCandidate(b.optString("mid", "0"), b.optInt("mline", 0), cand)
     }
+
+    // The control messages of Section 7.3.
+    fun control(t: String, reason: String? = null): String {
+        val o = JSONObject().put("t", t)
+        if (reason != null) o.put("reason", reason)
+        return o.toString()
+    }
+
+    fun controlType(text: String): Pair<String, String> = try {
+        val o = JSONObject(text)
+        o.optString("t", "") to o.optString("reason", "")
+    } catch (e: JSONException) {
+        "" to ""
+    }
 }
 
 // Outgoing messages of one side: counter and signer.
@@ -77,378 +107,750 @@ private class Outbox(val signer: MessageSigner, val from: String, val to: String
     fun build(type: String, body: JSONObject): JSONObject = SignedMessages.build(signer, from, to, sid, ++n, type, body)
 }
 
-// Viewer side: wakes the owner and receives the payload. run() blocks and
-// returns the result line of Section 13.
-class ConnectSession(
+// The live view sessions of the owner's process, by request id.
+object ViewSessions {
+    private val map = ConcurrentHashMap<String, ViewSession>()
+
+    fun put(s: ViewSession) { map[s.requestId] = s }
+    fun get(requestId: String): ViewSession? = map[requestId]
+    fun remove(requestId: String) { map.remove(requestId) }
+    fun all(): List<ViewSession> = map.values.toList()
+
+    fun stopForShare(shareId: String, reason: String) {
+        for (s in map.values) if (s.shareId == shareId) s.cancel(reason)
+    }
+
+    fun stopForUser(userId: String, reason: String) {
+        for (s in map.values) if (s.requesterId == userId) s.cancel(reason)
+    }
+
+    // A lock before Allow wipes every prepared session (D-096).
+    fun onVaultLocked() {
+        for (s in map.values) if (s.state == ViewSession.State.PREPARED) s.wipeBeforeAllow("locked")
+    }
+}
+
+// Owner side (Section 8.5): from the approval screen opening to the end of
+// the view. prepare() and allow() run on the approval screen's worker;
+// serve() blocks on the service thread and returns the outcome word.
+class ViewSession(
     private val app: PvApp,
-    private val peer: PeerProfile,
-    private val forceRelay: Boolean,
-    private val sizeBytes: Long,
-    private val say: (String) -> Unit
+    val requestId: String,
+    val shareId: String,
+    val requesterId: String,
+    private val requesterKey: ByteArray,
+    val requesterHandle: String,
+    @Volatile var sid: String,
+    val objectHex: String,
+    private val requestedAtMs: Long,
+    // Start of the timings in the result line: the push arrival when known.
+    startedAtMs: Long = System.currentTimeMillis()
 ) {
-    private val t0 = System.currentTimeMillis()
-    private fun ms(): Long = System.currentTimeMillis() - t0
+    enum class State { PREPARED, ALLOWED, SERVING, VIEWING, ENDED }
 
-    fun run(): String {
-        val sid = Sessions.newSid()
-        val session = app.accounts.session ?: return result(sid, outcome = "signed_out")
-        val own = session.userId
-        val topic = Topics.pair(own, peer.userId)
-        val events = EventQueue()
-        var wakeMs = -1L; var serviceMs = -1L; var channelMs = -1L; var payloadMs = -1L
-        var sign = "none"; var turn = "none"; var path = "none"; var size = 0L
-        var channel: SignalingChannel? = null
-        var peerConn: PeerSession? = null
-        var rejoined = false
-        var channelOpen = false
-        var lastIce = ""
-        val signer = IdentitySigner(app.identityKeys)
-        val outbox = Outbox(signer, own, peer.userId, sid)
-        val verifier = MessageVerifier(own, peer.userId, sid, peer.identityPublicKey)
-
-        fun finish(outcome: String): String {
-            try {
-                if (channelOpen) channel?.send(outbox.build("bye", JSONObject()))
-            } catch (e: Exception) {
-            }
-            peerConn?.let { if (path == "none" && channelMs >= 0) path = it.path() }
-            try { channel?.leave() } catch (e: Exception) {}
-            try { peerConn?.close() } catch (e: Exception) {}
-            return result(sid, wakeMs, serviceMs, sign, channelMs, payloadMs, size, path, turn, outcome)
-        }
-
-        // TURN credentials first: they are needed before the offer.
-        val servers = try {
-            app.accounts.withSession { app.accountService.turnCredentials(it) }.also { turn = if (it.any { s -> s.urls.any { u -> u.startsWith("turn") } }) "ok" else "none" }
-        } catch (e: AccountException) {
-            say("connect: turn credentials ${e.kind}")
-            emptyList()
-        }
-        if (forceRelay && turn == "none") return finish("no_turn")
-
-        // The join carries the access token: refresh it first when it is near expiry.
-        channel = try {
-            app.accounts.withSession { app.signaling.join(it, topic, events) }
-        } catch (e: SignalingException) {
-            say("connect: join ${e.kind}")
-            return finish(when (e.kind) { SignalingException.Kind.NotAllowed -> "not_allowed"; SignalingException.Kind.Unauthorized -> "unauthorized"; else -> "offline" })
-        } catch (e: AccountException) {
-            say("connect: join ${e.kind}")
-            return finish("unauthorized")
-        }
-        say("connect: joined at ${ms()} ms")
-
-        val wake = try {
-            app.accounts.withSession { app.accountService.wake(it, peer.userId, sid) }
-        } catch (e: AccountException) {
-            say("connect: wake ${e.kind}")
-            return finish("wake_failed")
-        }
-        if (wake.outcome != WakeOutcome.Sent) {
-            say("connect: wake ${wake.outcome} (${wake.status}${if (wake.detail > 0) ", fcm ${wake.detail}" else ""}${if (wake.reason.isNotEmpty()) ": ${wake.reason}" else ""})")
-            return finish(when (wake.outcome) {
-                WakeOutcome.NoDevice -> "no_device"; WakeOutcome.StaleDevice -> "stale_device"
-                WakeOutcome.RateLimited -> "rate_limited"; WakeOutcome.NotConfigured -> "wake_not_configured"; else -> "wake_failed"
-            })
-        }
-        wakeMs = ms()
-        say("connect: wake sent at $wakeMs ms")
-
-        // Phase 1: the owner's ready (or its status).
-        var deadline = System.currentTimeMillis() + Sessions.READY_WAIT_MS
-        var ready = false
-        while (!ready) {
-            val ev = events.poll(deadline) ?: return finish("unreachable")
-            when (ev) {
-                is Ev.Closed -> {
-                    if (rejoined) return finish("offline")
-                    rejoined = true
-                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
-                    say("signaling: rejoined after ${ms()} ms")
-                }
-                is Ev.Msg -> when (val v = verifier.check(ev.m)) {
-                    is Verdict.Status -> { serviceMs = ms(); sign = v.reason; say("connect: owner status ${v.reason}"); return finish(v.reason) }
-                    is Verdict.Ignored -> say("connect: ignored (${v.reason})")
-                    is Verdict.Rejected -> { serviceMs = ms(); sign = v.reason.replace(' ', '_'); say("connect: rejected (${v.reason})"); return finish(sign) }
-                    is Verdict.Accepted -> when (v.type) {
-                        "ready" -> { serviceMs = ms(); sign = "ok"; ready = true; say("connect: owner ready at $serviceMs ms") }
-                        "status" -> { serviceMs = ms(); sign = v.body.optString("reason", "status").take(32); return finish(sign) }
-                        else -> say("connect: unexpected ${v.type} before ready")
-                    }
-                }
-                else -> {}
-            }
-        }
-
-        // Phase 2: offer, answer, candidates, channel open.
-        val pcs = PeerSession(app, servers, forceRelay, events, say)
-        peerConn = pcs
-        pcs.offer()
-        deadline = System.currentTimeMillis() + Sessions.CHANNEL_WAIT_MS
-        var answered = false
-        var expectedHash = ""
-        while (!channelOpen) {
-            val ev = events.poll(deadline) ?: return finish(if (answered) "connect_failed${if (lastIce.isNotEmpty()) "_$lastIce" else ""}" else "no_answer")
-            when (ev) {
-                is Ev.LocalSdp -> if (!channel!!.send(outbox.build("offer", JSONObject().put("sdp", ev.sdp.description).put("size", sizeBytes)))) say("connect: offer not accepted by the server")
-                is Ev.LocalCand -> channel!!.send(outbox.build("ice", Sessions.candidateBody(ev.c)))
-                is Ev.Closed -> {
-                    if (rejoined) return finish("offline")
-                    rejoined = true
-                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
-                    say("signaling: rejoined after ${ms()} ms")
-                }
-                is Ev.Msg -> when (val v = verifier.check(ev.m)) {
-                    is Verdict.Status -> return finish(v.reason)
-                    is Verdict.Ignored -> {}
-                    is Verdict.Rejected -> { say("connect: rejected (${v.reason})"); return finish(v.reason.replace(' ', '_')) }
-                    is Verdict.Accepted -> when (v.type) {
-                        "answer" -> {
-                            size = v.body.optLong("size", -1)
-                            expectedHash = v.body.optString("sha256", "")
-                            if (size < 0 || expectedHash.length != 64) return finish("bad_answer")
-                            pcs.expect(size)
-                            pcs.acceptAnswer(v.body.optString("sdp", ""))
-                            answered = true
-                            deadline = System.currentTimeMillis() + Sessions.CHANNEL_WAIT_MS
-                            say("connect: answer at ${ms()} ms, payload $size bytes")
-                        }
-                        "ice" -> Sessions.candidateOf(v.body)?.let { pcs.addRemoteCandidate(it) }
-                        "bye" -> return finish("owner_bye")
-                        "status" -> return finish(v.body.optString("reason", "status").take(32))
-                        else -> {}
-                    }
-                }
-                is Ev.ChannelOpen -> { channelOpen = true; channelMs = ms(); say("connect: channel open at $channelMs ms") }
-                is Ev.IceFailed -> { lastIce = "ice_failed"; return finish("connect_failed_ice_failed") }
-                is Ev.ChannelClosed -> return finish("channel_closed")
-                is Ev.PayloadDone -> {}
-                is Ev.Cancelled -> return finish("cancelled")
-            }
-        }
-
-        // Phase 3: the payload.
-        deadline = System.currentTimeMillis() + Sessions.PAYLOAD_WAIT_MS
-        while (true) {
-            val ev = events.poll(deadline) ?: return finish("payload_timeout_${pcs.bytesReceived}")
-            when (ev) {
-                is Ev.PayloadDone -> {
-                    if (ev.size != size || !ev.hash.equals(expectedHash, ignoreCase = true)) return finish("hash_mismatch")
-                    payloadMs = ms()
-                    say("connect: payload verified at $payloadMs ms, first byte ${if (pcs.firstByteAtMs > 0) pcs.firstByteAtMs - t0 else -1} ms")
-                    path = pcs.path()
-                    return finish("ok")
-                }
-                is Ev.LocalCand -> channel?.send(outbox.build("ice", Sessions.candidateBody(ev.c)))
-                is Ev.Msg -> when (val v = verifier.check(ev.m)) {
-                    is Verdict.Accepted -> if (v.type == "ice") Sessions.candidateOf(v.body)?.let { pcs.addRemoteCandidate(it) }
-                    is Verdict.Rejected -> { say("connect: rejected (${v.reason})"); return finish(v.reason.replace(' ', '_')) }
-                    else -> {}
-                }
-                is Ev.Closed -> say("signaling: lost after open")
-                is Ev.ChannelClosed -> return finish("channel_closed_${pcs.bytesReceived}")
-                is Ev.IceFailed -> return finish("ice_failed_${pcs.bytesReceived}")
-                else -> {}
-            }
-        }
+    interface Listener {
+        // A short line for the approval screen.
+        fun onViewState(text: String)
+        fun onViewEnded(outcome: String)
     }
 
-    private fun result(sid: String, wake: Long = -1, service: Long = -1, sign: String = "none", channel: Long = -1, payload: Long = -1,
-                       size: Long = 0, path: String = "none", turn: String = "none", outcome: String): String {
-        fun t(v: Long) = if (v >= 0) v.toString() else "none"
-        return "connect: result sid=${sid.take(8)} wake=${t(wake)} service=${t(service)} sign=$sign channel=${t(channel)} payload=${t(payload)} size=$size path=$path turn=$turn outcome=$outcome"
+    companion object {
+        const val TAG = "PrivateVault"
     }
-}
 
-// What the owner's side knew about the wake, for its log line.
-class WakeInfo(val from: String, val sid: String, val receivedAtMs: Long, val priority: Int, val originalPriority: Int, val ageMs: Long) {
-    var fgs: String = "unknown"
-    var fgsAfterMs: Long = -1
-}
-
-// Owner side: answers one wake. run() blocks and returns the outcome word;
-// the log line and the serve_log record are written here.
-class ServeSession(private val app: PvApp, private val info: WakeInfo, private val signer: MessageSigner?, private val say: (String) -> Unit) {
-    private val t0 = System.currentTimeMillis()
-    private fun ms(): Long = System.currentTimeMillis() - t0
+    @Volatile var state = State.PREPARED
+        private set
+    @Volatile var listener: Listener? = null
+    // Re-acquires the service wake lock for the view.
+    @Volatile var wakeLockExtender: (() -> Unit)? = null
     private val events = EventQueue()
+    private var prepared: ShareCopy.Prepared? = null
+    private var signer: SessionSigner? = null
+    private var copy: ByteArray? = null
+    private var hash = ""
+    private var allowedAtMs = 0L
+    @Volatile private var openedOnce = false
+    private var attempts = 0
+    private val t0 = startedAtMs
+    // Timings for the result line.
+    private var receiptMs = -1L
+    private var readyMs = -1L
+    private var channelMs = -1L
+    private var sentMs = -1L
+    private var openedMs = -1L
+    private var closedMs = -1L
+    private var path = "none"
 
-    // Signed by the identity key and the vault locks: the session ends.
-    val signedByIdentity: Boolean get() = signer != null && signer.cert == null
-    fun cancel() = events.cancel()
+    val isPrepared: Boolean get() = state == State.PREPARED && prepared != null && signer != null
+    val copySize: Int get() = copy?.size ?: 0
+    val viewing: Boolean get() = state == State.VIEWING
 
-    fun run(): String {
-        val session = app.accounts.session ?: return record("signed_out", "none")
+    private fun say(line: String) = Log.i(TAG, line)
+
+    // What needs the vault (D-096): the scaled bitmap and the certified key.
+    // Returns a reason on failure; the session is then ended.
+    fun prepare(vault: Vault): String? {
+        if (state != State.PREPARED) return "state ${state.name.lowercase()}"
+        val p = ShareCopy.prepare(vault, NativeBridge.fromHex(objectHex))
+        if (p is ShareCopy.Prepare.Failed) {
+            state = State.ENDED
+            return p.reason
+        }
+        val ok = (p as ShareCopy.Prepare.Ok).prepared
+        val s = try {
+            SessionKeys.issue(app, requestId)
+        } catch (e: Exception) {
+            PhotoLoader.dispose(ok.bitmap)
+            state = State.ENDED
+            return "session key: ${e.javaClass.simpleName}"
+        }
+        synchronized(this) {
+            if (state != State.PREPARED) {
+                PhotoLoader.dispose(ok.bitmap)
+                s.wipe()
+                return "ended meanwhile"
+            }
+            prepared = ok
+            signer = s
+        }
+        say("view: prepared ${requestId.take(8)} ${ok.bitmap.width}x${ok.bitmap.height} from ${ok.sourceWidth}x${ok.sourceHeight}")
+        return null
+    }
+
+    // Deny, cancel, missed, a lock or the screen going before Allow.
+    fun wipeBeforeAllow(reason: String) {
+        synchronized(this) {
+            if (state != State.PREPARED) return
+            state = State.ENDED
+            PhotoLoader.dispose(prepared?.bitmap)
+            prepared = null
+            signer?.wipe()
+            signer = null
+        }
+        ViewSessions.remove(requestId)
+        say("view: wiped ${requestId.take(8)} ($reason)")
+    }
+
+    // After Allow, with the server's view code: watermark, encode, hash. No
+    // vault from here on.
+    fun allow(viewCode: String): Boolean {
+        val p: ShareCopy.Prepared
+        synchronized(this) {
+            if (state != State.PREPARED) return false
+            p = prepared ?: return false
+            prepared = null
+            state = State.ALLOWED
+        }
+        val bytes = ShareCopy.finish(p, requesterHandle, viewCode)
+        synchronized(this) {
+            copy = bytes
+            hash = Sessions.sha256Hex(bytes)
+            allowedAtMs = System.currentTimeMillis()
+        }
+        say("view: allowed ${requestId.take(8)} copy ${bytes.size} bytes")
+        return true
+    }
+
+    fun cancel(reason: String) {
+        if (state == State.PREPARED) { wipeBeforeAllow(reason); return }
+        events.q.add(Ev.Cancelled(reason))
+    }
+
+    // A view_retry push: the recipient asks again with a new sid.
+    fun retry(newSid: String) {
+        sid = newSid
+        events.q.add(Ev.Retry(newSid))
+    }
+
+    fun noteReceiptAt(wallMs: Long) { if (receiptMs < 0 && wallMs >= 0) receiptMs = wallMs - t0 }
+
+    // Whether a retry can still be served (D-084).
+    fun retryable(): Boolean = state != State.ENDED && !openedOnce && copy != null &&
+        System.currentTimeMillis() < allowedAtMs + Sessions.RETRY_WINDOW_MS + 30_000L
+
+    // Runs rounds until the view ends or the session expires; one round per
+    // sid. Returns the outcome word; the result line is recorded here.
+    fun serve(): String {
+        if (copy == null) return finish("not_allowed")
+        var outcome: String
+        while (true) {
+            state = State.SERVING
+            outcome = round()
+            if (outcome != "retry") break
+        }
+        return finish(outcome)
+    }
+
+    private fun end(outcome: String) = outcome
+
+    // One signaling session: join, ready until the offer, answer, channel,
+    // bytes, opened, the view, closed.
+    private fun round(): String {
+        val session = app.accounts.session ?: return "signed_out"
         val own = session.userId
-        val topic = Topics.pair(own, info.from)
+        val sid = this.sid
+        val signer = this.signer ?: return "no_key"
+        val bytes = copy ?: return "not_allowed"
+        val topic = Topics.view(requestId)
         var channel: SignalingChannel? = null
         var peerConn: PeerSession? = null
-        var rejoined = false
+        var rejoins = 0
         var channelOpen = false
-        val signWord = if (signer == null) "none" else if (signer.cert == null) "identity" else "serving"
+        val outbox = Outbox(signer, own, requesterId, sid)
+        val verifier = MessageVerifier(own, requesterId, sid, requesterKey, requestId)
+        val roundStart = System.currentTimeMillis()
+        fun ms(): Long = System.currentTimeMillis() - t0
 
-        fun finish(outcome: String): String {
-            val path = peerConn?.let { if (channelOpen) it.path() else null }
+        fun leave() {
+            peerConn?.let { if (channelOpen) path = it.path() }
             try { channel?.leave() } catch (e: Exception) {}
             try { peerConn?.close() } catch (e: Exception) {}
-            return record(outcome, signWord, path)
+        }
+        // A failed round before opened: the session waits for a retry.
+        fun failed(word: String): String {
+            say("view: round ${word} at ${ms()} ms")
+            leave()
+            return if (retryable()) "retry_wait" else word
+        }
+        fun stop(reason: String): String {
+            if (channelOpen) peerConn?.sendControl(Sessions.control("stop", reason))
+            leave()
+            return reason
+        }
+        fun rejoin(): Boolean {
+            if (rejoins >= Sessions.MAX_REJOINS) return false
+            rejoins++
+            channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return false }
+            say("signaling: rejoined after ${ms()} ms")
+            return true
         }
 
-        val peerKey = try {
-            app.accounts.withSession { app.accountService.profileById(it, info.from) }?.identityPublicKey
-        } catch (e: AccountException) {
-            say("serve: lookup ${e.kind}")
-            return finish("lookup_failed")
-        }
-        channel = try {
-            app.accounts.withSession { app.signaling.join(it, topic, events) }
-        } catch (e: SignalingException) {
-            say("serve: join ${e.kind}")
-            return finish("join_${e.kind.name.lowercase()}")
-        } catch (e: AccountException) {
-            say("serve: join ${e.kind}")
-            return finish("join_unauthorized")
-        }
-        say("serve: joined at ${ms()} ms")
-        if (signer == null) {
-            // The vault is locked and no serving key exists: the one unsigned message.
-            val status = JSONObject().put("v", SignedMessages.VERSION).put("from", own).put("to", info.from).put("sid", info.sid)
-                .put("type", "status").put("body", JSONObject().put("reason", "owner_locked").toString())
-            channel.send(status)
-            say("serve: owner locked, status sent at ${ms()} ms")
-            return finish("owner_locked")
-        }
-        if (peerKey == null) {
-            say("serve: peer has no key")
-            return finish("peer_no_key")
-        }
-        val outbox = Outbox(signer, own, info.from, info.sid)
-        val verifier = MessageVerifier(own, info.from, info.sid, peerKey)
         val servers = try {
             app.accounts.withSession { app.accountService.turnCredentials(it) }
         } catch (e: AccountException) {
-            say("serve: turn credentials ${e.kind}")
+            say("view: turn credentials ${e.kind}")
             emptyList()
         }
-        if (!channel.send(outbox.build("ready", JSONObject()))) say("serve: ready not accepted by the server")
-        say("serve: ready sent at ${ms()} ms")
+        channel = try {
+            app.accounts.withSession { app.signaling.join(it, topic, events) }
+        } catch (e: SignalingException) {
+            say("view: join ${e.kind}")
+            return failed("join_${e.kind.name.lowercase()}")
+        } catch (e: AccountException) {
+            say("view: join ${e.kind}")
+            return failed("join_unauthorized")
+        }
+        say("view: joined at ${ms()} ms")
 
-        // The offer.
-        var deadline = System.currentTimeMillis() + Sessions.READY_WAIT_MS
-        var payload: ByteArray? = null
+        // Ready every 2 s until the offer (D-097).
+        val readyUntil = System.currentTimeMillis() + Sessions.READY_WAIT_MS
+        var nextReady = 0L
         var pcs: PeerSession? = null
         while (pcs == null) {
-            val ev = events.poll(deadline) ?: return finish("no_offer")
-            if (ev is Ev.Cancelled) return finish("vault_locked")
+            val now = System.currentTimeMillis()
+            if (now >= readyUntil) return failed("no_offer")
+            if (now >= nextReady) {
+                if (!channel!!.send(outbox.build("ready", JSONObject()))) say("view: ready not accepted by the server")
+                if (readyMs < 0) { readyMs = ms(); say("view: ready sent at $readyMs ms") }
+                nextReady = now + Sessions.READY_REPEAT_MS
+            }
+            val ev = events.poll(minOf(nextReady, readyUntil)) ?: continue
             when (ev) {
-                is Ev.Closed -> {
-                    if (rejoined) return finish("offline")
-                    rejoined = true
-                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
-                    say("signaling: rejoined after ${ms()} ms")
-                }
+                is Ev.Cancelled -> return stop(ev.reason)
+                is Ev.Retry -> { leave(); return "retry" }
+                is Ev.Closed -> if (!rejoin()) return failed("offline")
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
-                    is Verdict.Ignored -> say("serve: ignored (${v.reason})")
-                    is Verdict.Rejected -> { say("serve: rejected (${v.reason})"); return finish("bad_" + v.reason.replace(' ', '_')) }
+                    is Verdict.Ignored -> say("view: ignored (${v.reason})")
+                    is Verdict.Rejected -> { say("view: rejected (${v.reason})"); return failed("bad_" + v.reason.replace(' ', '_')) }
                     is Verdict.Status -> {}
                     is Verdict.Accepted -> when (v.type) {
                         "offer" -> {
-                            val want = v.body.optLong("size", Sessions.DEFAULT_PAYLOAD).coerceIn(1L, Sessions.MAX_PAYLOAD)
-                            val bytes = ByteArray(want.toInt())
-                            SecureRandom().nextBytes(bytes)
-                            payload = bytes
-                            val p = PeerSession(app, servers, false, events, say)
+                            val p = PeerSession(app, servers, false, events) { say(it) }
                             peerConn = p
                             pcs = p
                             p.answer(v.body.optString("sdp", ""))
-                            say("serve: offer at ${ms()} ms, payload $want bytes")
+                            say("view: offer at ${ms()} ms")
                         }
-                        "bye" -> return finish("viewer_bye")
-                        else -> say("serve: unexpected ${v.type} before the offer")
+                        "bye" -> return failed("recipient_bye")
+                        "status" -> return failed(v.body.optString("reason", "status").take(32))
+                        else -> say("view: unexpected ${v.type} before the offer")
                     }
                 }
                 else -> {}
             }
         }
         val p: PeerSession = pcs
-        val bytes = payload!!
-        val hash = Sessions.sha256Hex(bytes)
 
-        // Answer, candidates, channel open.
-        deadline = System.currentTimeMillis() + Sessions.CHANNEL_WAIT_MS
+        // Answer with size and hash, candidates, channel open.
+        var deadline = System.currentTimeMillis() + Sessions.CHANNEL_WAIT_MS
         while (!channelOpen) {
-            val ev = events.poll(deadline) ?: return finish("channel_timeout")
-            if (ev is Ev.Cancelled) return finish("vault_locked")
+            val ev = events.poll(deadline) ?: return failed("channel_timeout")
             when (ev) {
-                is Ev.LocalSdp -> if (!channel!!.send(outbox.build("answer", JSONObject().put("sdp", ev.sdp.description).put("size", bytes.size).put("sha256", hash)))) say("serve: answer not accepted by the server")
+                is Ev.Cancelled -> return stop(ev.reason)
+                is Ev.Retry -> { leave(); return "retry" }
+                is Ev.LocalSdp -> if (!channel!!.send(outbox.build("answer", JSONObject().put("sdp", ev.sdp.description).put("size", bytes.size).put("sha256", hash)))) say("view: answer not accepted by the server")
                 is Ev.LocalCand -> channel!!.send(outbox.build("ice", Sessions.candidateBody(ev.c)))
-                is Ev.Closed -> {
-                    if (rejoined) return finish("offline")
-                    rejoined = true
-                    channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return finish("offline") }
-                    say("signaling: rejoined after ${ms()} ms")
-                }
+                is Ev.Closed -> if (!rejoin()) return failed("offline")
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
                     is Verdict.Accepted -> when (v.type) {
                         "ice" -> Sessions.candidateOf(v.body)?.let { p.addRemoteCandidate(it) }
-                        "bye" -> return finish("viewer_bye")
+                        "bye" -> return failed("recipient_bye")
+                        "status" -> return failed(v.body.optString("reason", "status").take(32))
                         else -> {}
                     }
-                    is Verdict.Rejected -> { say("serve: rejected (${v.reason})"); return finish("bad_" + v.reason.replace(' ', '_')) }
+                    is Verdict.Rejected -> { say("view: rejected (${v.reason})"); return failed("bad_" + v.reason.replace(' ', '_')) }
                     else -> {}
                 }
-                is Ev.ChannelOpen -> { channelOpen = true; say("serve: channel open at ${ms()} ms") }
-                is Ev.IceFailed -> return finish("ice_failed")
-                is Ev.ChannelClosed -> return finish("channel_closed")
+                is Ev.ChannelOpen -> { channelOpen = true; channelMs = ms(); say("view: channel open at $channelMs ms"); wakeLockExtender?.invoke() }
+                is Ev.IceFailed -> return failed("ice_failed")
+                is Ev.ChannelClosed -> return failed("channel_closed")
                 else -> {}
             }
         }
 
-        // The payload, then wait for the viewer's bye.
+        // The copy, then report_sent.
+        attempts++
         val stalls = p.send(bytes)
-        if (stalls < 0) return finish("send_failed")
-        val drained = p.drain(Sessions.SERVE_IDLE_MS)
-        say("serve: ${bytes.size} bytes queued at ${ms()} ms, $stalls stalls, drained $drained")
-        deadline = System.currentTimeMillis() + Sessions.SERVE_IDLE_MS
+        if (stalls < 0) return failed("send_failed")
+        val drained = p.drain(Sessions.OPEN_WAIT_MS)
+        sentMs = ms()
+        say("view: ${bytes.size} bytes sent at $sentMs ms, $stalls stalls, drained $drained")
+        report("sent") { app.accountService.reportSent(it, requestId) }
+        listener?.onViewState("sent, waiting for the opening")
+
+        // Opened within 30 s, then the view until closed, stop or the limit.
+        deadline = System.currentTimeMillis() + Sessions.OPEN_WAIT_MS
+        var viewUntil = 0L
         while (true) {
-            val ev = events.poll(deadline) ?: return finish(if (drained) "ok_no_bye" else "bye_timeout")
-            if (ev is Ev.Cancelled) return finish("vault_locked")
+            val ev = events.poll(deadline) ?: return if (openedOnce) limitOrClose(p, channel) else failed("no_open")
             when (ev) {
+                is Ev.Cancelled -> { val r = stop(ev.reason); if (openedOnce) closeReport(); return r }
+                is Ev.Retry -> { if (openedOnce) { leave(); return "viewed" }; leave(); return "retry" }
+                is Ev.Control -> {
+                    val (t, _) = Sessions.controlType(ev.text)
+                    when (t) {
+                        "opened" -> if (!openedOnce) {
+                            openedOnce = true
+                            openedMs = ms()
+                            state = State.VIEWING
+                            say("view: opened at $openedMs ms")
+                            report("opened") { app.accountService.reportOpened(it, requestId) }
+                            listener?.onViewState("viewing now")
+                            viewUntil = System.currentTimeMillis() + Sessions.VIEW_LIMIT_MS
+                            deadline = viewUntil
+                        }
+                        "closed" -> { closedMs = ms(); leave(); if (openedOnce) closeReport(); return if (openedOnce) "viewed" else failed("closed_before_open") }
+                        else -> say("view: control ${t.take(16)} ignored")
+                    }
+                }
                 is Ev.Msg -> when (val v = verifier.check(ev.m)) {
                     is Verdict.Accepted -> when (v.type) {
-                        "bye" -> return finish("ok")
                         "ice" -> Sessions.candidateOf(v.body)?.let { p.addRemoteCandidate(it) }
+                        "bye" -> { closedMs = ms(); leave(); if (openedOnce) closeReport(); return if (openedOnce) "viewed" else failed("recipient_bye") }
+                        "status" -> if (!openedOnce) return failed(v.body.optString("reason", "status").take(32))
                         else -> {}
                     }
-                    is Verdict.Rejected -> return finish("bad_" + v.reason.replace(' ', '_'))
+                    is Verdict.Rejected -> { say("view: rejected (${v.reason})"); if (!openedOnce) return failed("bad_" + v.reason.replace(' ', '_')) }
                     else -> {}
                 }
                 is Ev.LocalCand -> channel?.send(outbox.build("ice", Sessions.candidateBody(ev.c)))
                 is Ev.Closed -> say("signaling: lost after open")
-                is Ev.ChannelClosed -> return finish(if (drained) "ok_channel_closed" else "channel_closed")
-                is Ev.IceFailed -> return finish(if (drained) "ok_ice_failed" else "ice_failed")
+                is Ev.ChannelClosed, is Ev.IceFailed -> { closedMs = ms(); leave(); if (openedOnce) closeReport(); return if (openedOnce) "viewed_lost" else failed("channel_closed") }
                 else -> {}
             }
+            if (openedOnce && System.currentTimeMillis() >= viewUntil) return limitOrClose(p, channel)
         }
     }
 
-    // The owner's result line (Section 13): logcat always, serve_log.txt in
-    // the debug build. Nothing but timings, words and the sid prefix.
-    private fun record(outcome: String, sign: String, path: String? = null): String {
-        val line = "serve: sid=${info.sid.take(8)} prio=${info.priority}/${info.originalPriority} age=${info.ageMs} fgs=${info.fgs} after=${info.fgsAfterMs} sign=$sign outcome=$outcome ${ms()}" +
-            (path?.let { " path=$it" } ?: "")
+    private fun limitOrClose(p: PeerSession, channel: SignalingChannel?): String {
+        say("view: 5 minute limit")
+        p.sendControl(Sessions.control("stop", "limit"))
+        closedMs = System.currentTimeMillis() - t0
+        path = p.path()
+        try { channel?.leave() } catch (e: Exception) {}
+        try { p.close() } catch (e: Exception) {}
+        closeReport()
+        return "limit"
+    }
+
+    private fun closeReport() {
+        if (closedMs < 0) closedMs = System.currentTimeMillis() - t0
+        report("closed") { app.accountService.reportClosed(it, requestId, "viewed") }
+    }
+
+    private fun report(name: String, call: (Session) -> String) {
+        try {
+            val word = app.accounts.withSession(call)
+            say("view: report_$name $word")
+        } catch (e: Exception) {
+            say("view: report_$name failed (${e.javaClass.simpleName})")
+        }
+    }
+
+    // The end of the session: copy and key wiped, the result line written.
+    private fun finish(outcome: String): String {
+        synchronized(this) {
+            state = State.ENDED
+            copy?.fill(0)
+            copy = null
+            signer?.wipe()
+            signer = null
+            PhotoLoader.dispose(prepared?.bitmap)
+            prepared = null
+        }
+        ViewSessions.remove(requestId)
+        fun t(v: Long) = if (v >= 0) v.toString() else "none"
+        val duration = if (openedMs >= 0 && closedMs >= 0) closedMs - openedMs else -1
+        val line = "view: result req=${requestId.take(8)} sid=${sid.take(8)} receipt=${t(receiptMs)} ready=${t(readyMs)} channel=${t(channelMs)} sent=${t(sentMs)} opened=${t(openedMs)} duration=${t(duration)} attempts=$attempts path=$path outcome=$outcome"
         say(line)
-        ServeLog.append(app, line)
+        ViewLog.append(app, line)
+        listener?.onViewEnded(outcome)
         return outcome
     }
 }
 
-// files/debug/serve_log.txt: one line per wake, read by serve_status after
-// the process was killed. Debug build only.
-object ServeLog {
+// The one request session of the recipient's process (Section 10): from the
+// tap on a share to the end of the view. Drives the waiting screen and the
+// viewer through the listener, all on its own thread.
+object RequestSessions {
+    @Volatile var current: RequestSession? = null
+}
+
+class RequestSession(
+    private val app: PvApp,
+    val share: SharedWithMe,
+    private val listener: Listener,
+    private val badSignature: Boolean = false
+) {
+    interface Listener {
+        fun onRequestState(text: String)
+        // The copy arrived and verified: the viewer takes the bytes.
+        fun onCopy(copy: ByteArray)
+        // Over without a view; message is what the screen says.
+        fun onRequestFailed(word: String, message: String)
+        // During the view: the owner stopped it or the channel was lost.
+        fun onViewStopped(reason: String)
+    }
+
+    companion object {
+        const val TAG = "PrivateVault"
+    }
+
+    private val events = EventQueue()
+    @Volatile var requestId: String? = null
+        private set
+    @Volatile private var cancelled = false
+    @Volatile private var viewing = false
+    @Volatile private var opened = false
+    private val t0 = System.currentTimeMillis()
+    private fun ms(): Long = System.currentTimeMillis() - t0
+    private fun say(line: String) = Log.i(TAG, line)
+    private var thread: Thread? = null
+    @Volatile var lastOutcome = ""
+        private set
+
+    fun start() {
+        RequestSessions.current = this
+        thread = Thread({ run() }, "pv-request").also { it.start() }
+    }
+
+    // The user leaves the waiting screen: the request is cancelled.
+    fun cancel() {
+        cancelled = true
+        events.q.add(Ev.Cancelled("cancelled"))
+    }
+
+    // The viewer shows the photo.
+    fun opened() { events.q.add(Ev.Send("opened")) }
+
+    // The viewer closed, for whatever reason.
+    fun closed() { events.q.add(Ev.Send("closed")) }
+
+    private fun run() {
+        val outcome = try {
+            runInner()
+        } catch (e: Exception) {
+            say("request: ${e.javaClass.simpleName}")
+            listener.onRequestFailed("error", "Something went wrong")
+            "error_${e.javaClass.simpleName}"
+        }
+        lastOutcome = outcome
+        say("request: result req=${(requestId ?: "").take(8)} outcome=$outcome ${ms()} ms")
+        if (RequestSessions.current === this) RequestSessions.current = null
+    }
+
+    private fun fail(word: String, message: String): String {
+        listener.onRequestFailed(word, message)
+        return word
+    }
+
+    private fun runInner(): String {
+        val session = app.accounts.session ?: return fail("signed_out", "Signed out")
+        val own = session.userId
+        val ownerKey = share.ownerKey ?: return fail("no_key", "Not available")
+        var sid = Sessions.newSid()
+        val ts = System.currentTimeMillis()
+        val signer: MessageSigner = if (badSignature) {
+            // A signature under a key that is not this install's (T3 view_badsig).
+            val pub = ByteArray(NativeBridge.IDENTITY_PUBLIC_BYTES)
+            val out = LongArray(1)
+            if (NativeBridge.nativeSessionKeypair(pub, out) != NativeBridge.OK) return fail("error", "Something went wrong")
+            SessionSigner(out[0], pub, JSONObject())
+        } else IdentitySigner(app.identityKeys)
+        val sig = try {
+            SignedMessages.signRequest(signer, share.shareId, own, sid, ts)
+        } catch (e: IllegalStateException) {
+            return fail("locked", "Vault locked")
+        } finally {
+            if (signer is SessionSigner) signer.wipe()
+        }
+        listener.onRequestState("asking")
+        val r = try {
+            app.accounts.withSession { app.accountService.viewRequest(it, share.shareId, sid, ts, sig) }
+        } catch (e: AccountException) {
+            return fail("offline", "Offline")
+        }
+        val id = r.requestId
+        when {
+            r.status == 429 -> return fail("too_soon", "Too soon, try again in ${r.retryAfterS} s")
+            id == null -> return fail(r.error, if (r.error == "revoked" || r.error == "not_accepted" || r.error == "no_share") "Not available" else "Could not ask (${r.error})")
+        }
+        requestId = id
+        say("request: ${id!!.take(8)} ${if (r.ok) "sent" else r.error} at ${ms()} ms")
+        if (!r.ok) listener.onRequestState(if (r.error == "no_device") "The owner's phone is not reachable" else "waiting (${r.error})")
+        else listener.onRequestState("Waiting for approval")
+
+        val identity = IdentitySigner(app.identityKeys)
+        val topic = Topics.view(id)
+        var channel: SignalingChannel? = try {
+            app.accounts.withSession { app.signaling.join(it, topic, events) }
+        } catch (e: Exception) {
+            say("request: join ${(e as? SignalingException)?.kind ?: e.javaClass.simpleName}")
+            null
+        }
+        var rejoins = 0
+        var outbox = Outbox(identity, own, share.ownerId, sid)
+        var verifier = MessageVerifier(own, share.ownerId, sid, ownerKey, id)
+        var pcs: PeerSession? = null
+        var channelOpen = false
+        var expectedHash = ""
+        var size = -1L
+        var copy: ByteArray? = null
+        var repushed = false
+        var allowedSeenAt = 0L
+        var nextPoll = System.currentTimeMillis() + Sessions.POLL_MS
+        var lossAt = 0L
+        var attempts = 1
+
+        fun leavePeer() {
+            try { pcs?.close() } catch (e: Exception) {}
+            pcs = null
+            channelOpen = false
+        }
+        fun leaveAll() {
+            leavePeer()
+            try { channel?.leave() } catch (e: Exception) {}
+            channel = null
+        }
+        fun rejoin(): Boolean {
+            if (rejoins >= Sessions.MAX_REJOINS) return false
+            rejoins++
+            channel = try { app.accounts.withSession { app.signaling.join(it, topic, events) } } catch (e: Exception) { return false }
+            say("signaling: rejoined after ${ms()} ms")
+            return true
+        }
+        fun report(word: String) {
+            try {
+                val w = app.accounts.withSession { app.accountService.reportClosed(it, id, word) }
+                say("request: report_closed $word -> $w")
+            } catch (e: Exception) {
+                say("request: report_closed failed (${e.javaClass.simpleName})")
+            }
+        }
+        fun cancelOnServer() {
+            try {
+                val c = app.accounts.withSession { app.accountService.viewCancel(it, id) }
+                say("request: cancel ${c.statusWord.ifEmpty { c.error }}")
+            } catch (e: Exception) {
+                say("request: cancel failed (${e.javaClass.simpleName})")
+            }
+        }
+        // A failed delivery: retry within the window, else failed.
+        fun retryOrFail(word: String): String? {
+            say("request: delivery $word at ${ms()} ms")
+            leavePeer()
+            val newSid = Sessions.newSid()
+            val rr = try {
+                app.accounts.withSession { app.accountService.viewRetry(it, id, newSid) }
+            } catch (e: AccountException) {
+                null
+            }
+            if (rr == null || !rr.ok) {
+                say("request: retry ${rr?.error ?: "offline"}")
+                report("failed")
+                leaveAll()
+                return fail("failed", "The transfer failed")
+            }
+            attempts++
+            sid = newSid
+            outbox = Outbox(identity, own, share.ownerId, sid)
+            verifier = MessageVerifier(own, share.ownerId, sid, ownerKey, id)
+            expectedHash = ""
+            size = -1
+            allowedSeenAt = System.currentTimeMillis()
+            listener.onRequestState("Trying again")
+            return null
+        }
+
+        // TURN credentials before the offer.
+        val servers = try {
+            app.accounts.withSession { app.accountService.turnCredentials(it) }
+        } catch (e: AccountException) {
+            say("request: turn credentials ${e.kind}")
+            emptyList()
+        }
+
+        while (true) {
+            val now = System.currentTimeMillis()
+            var deadline = nextPoll
+            if (viewing && lossAt > 0) deadline = minOf(deadline, lossAt + Sessions.LOSS_GRACE_MS)
+            val ev = events.poll(deadline)
+            if (ev == null) {
+                val t = System.currentTimeMillis()
+                if (viewing && lossAt > 0 && t >= lossAt + Sessions.LOSS_GRACE_MS) {
+                    say("request: channel lost for ${Sessions.LOSS_GRACE_MS} ms")
+                    listener.onViewStopped("lost")
+                    lossAt = 0
+                    continue
+                }
+                if (t < nextPoll) continue
+                nextPoll = t + Sessions.POLL_MS
+                if (viewing) continue
+                // The poll (step 3 of 4.2).
+                val state = try {
+                    app.accounts.withSession { app.accountService.requestState(it, id) }
+                } catch (e: AccountException) {
+                    say("request: poll ${e.kind}")
+                    null
+                } ?: continue
+                when (state.outcome) {
+                    "pending" -> {
+                        if (!repushed && state.deliveredAt == null && ms() >= Sessions.REPUSH_AT_MS) {
+                            repushed = true
+                            val rp = try { app.accounts.withSession { app.accountService.viewRepush(it, id) } } catch (e: AccountException) { null }
+                            say("request: repush ${rp?.let { if (it.ok) "sent" else it.error } ?: "offline"}")
+                        }
+                    }
+                    "allowed" -> {
+                        if (allowedSeenAt == 0L) allowedSeenAt = t
+                        // Allowed but no channel after 45 s: a failed delivery.
+                        if (!channelOpen && t - allowedSeenAt > 45_000L) retryOrFail("no_channel")?.let { return it }
+                    }
+                    "viewed" -> {}
+                    "denied", "cancelled", "refused_revoked" -> { leaveAll(); return fail(state.outcome, "Not available") }
+                    "missed" -> { leaveAll(); return fail("missed", "The owner did not answer") }
+                    "failed" -> { leaveAll(); return fail("failed", "The transfer failed") }
+                    else -> { leaveAll(); return fail(state.outcome, "Not available") }
+                }
+                continue
+            }
+            when (ev) {
+                is Ev.Cancelled -> {
+                    if (viewing) {
+                        pcs?.sendControl(Sessions.control("closed"))
+                        leaveAll()
+                        report("viewed")
+                        return "closed"
+                    }
+                    leaveAll()
+                    if (copy == null) cancelOnServer()
+                    return "cancelled"
+                }
+                is Ev.Send -> {
+                    if (ev.text == "opened" && !opened) {
+                        opened = true
+                        viewing = true
+                        pcs?.sendControl(Sessions.control("opened"))
+                        try {
+                            val w = app.accounts.withSession { app.accountService.reportOpened(it, id) }
+                            say("request: report_opened $w")
+                        } catch (e: Exception) {
+                            say("request: report_opened failed (${e.javaClass.simpleName})")
+                        }
+                    } else if (ev.text == "closed") {
+                        if (channelOpen) pcs?.sendControl(Sessions.control("closed"))
+                        leaveAll()
+                        report(if (opened) "viewed" else "failed")
+                        return if (opened) "closed" else "closed_before_open"
+                    }
+                }
+                is Ev.Closed -> {
+                    if (viewing) { say("signaling: lost during the view") }
+                    else if (!rejoin()) say("signaling: not rejoined, polling only")
+                }
+                is Ev.Msg -> when (val v = verifier.check(ev.m)) {
+                    is Verdict.Ignored -> {}
+                    is Verdict.Status -> say("request: owner status ${v.reason}")
+                    is Verdict.Rejected -> say("request: rejected (${v.reason})")
+                    is Verdict.Accepted -> when (v.type) {
+                        "ready" -> if (pcs == null) {
+                            say("request: owner ready at ${ms()} ms")
+                            listener.onRequestState("Connecting")
+                            val p = PeerSession(app, servers, false, events) { say(it) }
+                            pcs = p
+                            p.offer()
+                        }
+                        "answer" -> if (pcs != null && size < 0) {
+                            size = v.body.optLong("size", -1)
+                            expectedHash = v.body.optString("sha256", "")
+                            if (size <= 0 || expectedHash.length != 64) { retryOrFail("bad_answer")?.let { return it }; continue }
+                            pcs!!.expect(size, keep = true)
+                            pcs!!.acceptAnswer(v.body.optString("sdp", ""))
+                            say("request: answer at ${ms()} ms, copy $size bytes")
+                        }
+                        "ice" -> Sessions.candidateOf(v.body)?.let { pcs?.addRemoteCandidate(it) }
+                        "bye" -> { leaveAll(); return fail("owner_bye", "Not available") }
+                        else -> {}
+                    }
+                }
+                is Ev.LocalSdp -> if (channel?.send(outbox.build("offer", JSONObject().put("sdp", ev.sdp.description))) != true) say("request: offer not accepted by the server")
+                is Ev.LocalCand -> channel?.send(outbox.build("ice", Sessions.candidateBody(ev.c)))
+                is Ev.ChannelOpen -> { channelOpen = true; say("request: channel open at ${ms()} ms"); listener.onRequestState("Receiving") }
+                is Ev.PayloadDone -> {
+                    if (ev.size != size || !ev.hash.equals(expectedHash, ignoreCase = true)) {
+                        channel?.send(outbox.build("status", JSONObject().put("reason", "failed")))
+                        retryOrFail("hash_mismatch")?.let { return it }
+                        continue
+                    }
+                    say("request: copy verified at ${ms()} ms, attempts $attempts, path ${pcs?.path()}")
+                    copy = pcs!!.takeReceived()
+                    if (copy == null) { retryOrFail("no_copy")?.let { return it }; continue }
+                    listener.onCopy(copy!!)
+                }
+                is Ev.Control -> {
+                    val (t, reason) = Sessions.controlType(ev.text)
+                    if (t == "stop") {
+                        say("request: stop ${reason.take(16)}")
+                        if (viewing) listener.onViewStopped(reason) else { leaveAll(); return fail("stopped", "Not available") }
+                    }
+                }
+                is Ev.IceDisconnected -> if (viewing) lossAt = if (ev.disconnected) System.currentTimeMillis() else 0L
+                is Ev.ChannelClosed, is Ev.IceFailed -> {
+                    if (viewing) { say("request: channel closed during the view"); listener.onViewStopped("lost") }
+                    else if (copy == null) retryOrFail("channel_closed")?.let { return it }
+                }
+                else -> {}
+            }
+        }
+    }
+}
+
+// files/debug/view_log.txt: one line per view, read by view_log after the
+// process was killed. Debug build only.
+object ViewLog {
     private const val MAX_BYTES = 256 * 1024
 
-    fun file(context: Context): File = File(File(context.filesDir, "debug"), "serve_log.txt")
+    fun file(context: Context): File = File(File(context.filesDir, "debug"), "view_log.txt")
 
     @Synchronized
     fun append(context: Context, line: String) {
@@ -459,7 +861,7 @@ object ServeLog {
             if (f.length() > MAX_BYTES) f.delete()
             f.appendText(line + "\n")
         } catch (e: java.io.IOException) {
-            Log.i(Sessions.TAG, "serve log: write failed")
+            Log.i(Sessions.TAG, "view log: write failed")
         }
     }
 

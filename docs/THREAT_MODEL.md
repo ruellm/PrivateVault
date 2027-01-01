@@ -489,3 +489,58 @@ media (none moves in 5B), about the servers' own security, or about Google's. De
 - The wake `502` body carries FCM's error sentence in the R&D builds; it goes back to a
   status code before release (design Section 8.2).
 
+
+## 15. Stage 5C1 additions: photo sharing with approval (approved 2026-12-31 at the Milestone B checkpoint; server checked by the Milestone C script 2026-12-31; phones at Milestone D 2027-01-01)
+
+What 5C1 claims, and only this: **a photo leaves the owner's phone only as a watermarked
+copy, made in memory after the owner approved one request on that phone, over the 5B
+channel to the recipient the owner named; the recipient's phone holds it in memory for at
+most 5 minutes; the server holds who shared with whom, who asked when, and what happened,
+never the photo; a revoke stops future views and closes the open one.** No claim about
+the recipient filming the screen, about the server's or Google's own security, or about
+a modified recipient app's reports. Design: `docs/PHASE5C1_DESIGN.md`, Section 15 of
+which lists the same threats.
+
+### 15.1 New assets
+
+| Asset | Where it lives | Lifetime |
+|---|---|---|
+| The scaled bitmap | memory on the owner's phone, from the approval screen to the encoding | until Allow encodes it, or a wipe on Deny, cancel, `missed`, a lock before Allow |
+| The copy | memory on both phones | at most 10 minutes on the owner's, 5 on the recipient's; erased at close, stop, lock, leaving the app |
+| Session key and certificate (`pv-cert-2`, names one request) | guarded memory on the owner's phone | at most 10 minutes from the approval screen |
+| View code | the row; drawn into the copy | the life of the record |
+| Share record `shares.pvo` (share to object links, contact keys, pending revokes, notice flag) | beside `vault.key`, under the VMK | until erase |
+| Request record (`contacts`, `shares`, `view_requests`) | the server; readable through functions with fixed columns | until the project deletes rows |
+
+### 15.2 Threats and the Stage 5C1 position
+
+| # | Threat | Position |
+|---|---|---|
+| T90 | The server learns photo content or identity | it stores a random share id, user ids, handles, times, outcomes, codes, `sid` and signatures; no object id, name, thumbnail or pixel reaches it (grep in review: no vault read in the account or signaling layers; T2 `ShareAccessTest` lists the function columns) |
+| T91 | The recipient keeps or passes on the photo | a second phone filming the screen is not preventable (brief Section 6); `FLAG_SECURE` and hidden overlays (`HIDE_OVERLAY_WINDOWS`) stop screenshots, screen recording and overlay capture on the device itself (T3); the watermark names the recipient, the date and a code that identifies the viewing in the owner's record |
+| T92 | A stolen recipient session token asks for a view, or a captured request is shown again | the owner's app shows only requests whose `pv-req-1` signature (share, requester, `sid`, `ts`) verifies under the recipient's recorded identity key and was not seen before (D-077); the token alone cannot sign |
+| T93 | A forged approval or a forged owner | the server accepts Allow from the owner's session only; the recipient connects only after a `ready` signed by a key certified by the owner's identity key for this request id; the signaling policy admits the two members of the request only |
+| T94 | Replay of a session key or certificate | the certificate names one request id and expires after 10 minutes; `sid` and counters as in 5B (T2 `SignedMessageTest`) |
+| T95 | A modified recipient app lies about `opened` and `closed` or keeps the photo open | not preventable; the opened and closed times come from reports; the owner's own `sent_at`, `opened` and `closed` reports bound what the recipient can claim ("sent, opening not confirmed", the owner's `closed_at` wins); the owner's 5 minute `stop` and the revoke `stop` are sent, not enforced (brief Section 6) |
+| T96 | A third user on the channel | the `view:` policies call `view_topic_allowed`, which admits the owner and the requester of a `pending`, `allowed` or `viewed` request and answers false for any other topic (T2 `SignalingAuthTest`, `ShareAccessTest`) |
+| T97 | Unsolicited pushes to a phone | `wake` is gone; a push needs an active share, an accepted contact and the recipient's session, one per minute per share (T2); a blocked or unknown person reaches the phone through one contact request only, with one share and one push while it is pending, and at most 20 contact requests a day (brief acceptance 9) |
+| T98 | A changed profile key | compared with the recorded key before sharing (the `find_profile` call), before showing a request and before asking; the user must confirm a change (P5C-21); the first contact trusts the server once (T64 stays) |
+| T99 | Learning that one was blocked | the sharer sees `declined` and `not_available` in both cases (D-085) |
+| T100 | The owner's phone after the approval screen opens | the scaled bitmap and the session key live in the process from the approval screen on, the copy after Allow, all for at most 10 minutes, also after a lock once Allow was tapped; before Allow a lock wipes them; a compromise of the device in that window exposes that one photo, not the vault |
+| T101 | Request record as a tracking surface | the server operator sees who asks whom and when; the same as T65 with more rows; nothing is added about content |
+| T102 | A revoke that the server never receives | the phone refuses first; the server rows stay `pending` until `missed`; the recipient sees the share until the server learns; retried at every unlock; erase and a sign-in without a record call `revoke_all_shares` so a lost record cannot leave a share active |
+| T103 | Two requests at once on one share | `request_claim` locks the share row; the second waits and meets the one-minute rule (T2 cannot provoke the race; reasoned from the SQL) |
+| T104 | Reading the tables around the functions | no grant of any kind for `anon` or `authenticated` on the three tables and row-level security on with no policy; every read is a function with a fixed column list (T2 `ShareAccessTest`, Milestone C script, 190 checks) |
+
+### 15.3 Residual risks
+
+- The limits of brief Section 6: a camera pointed at the screen, a modified recipient
+  app, the recipient describing the photo.
+- Supabase and Google see metadata and timing; polling every 5 s while waiting is
+  visible to the server as such.
+- The alphabet of the view code gives 887 million codes, fine for one owner's record,
+  not a secret.
+- `view_topic_allowed` tells a caller who holds a request id whether that id is one of
+  theirs and live.
+- The 5B residuals (Section 14.3) stand; the `502` body of `request-view` carries the
+  FCM error sentence in the R&D builds, as `wake` did.

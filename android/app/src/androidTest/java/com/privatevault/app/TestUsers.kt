@@ -5,9 +5,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 
-// The two email test users (D-058) for the Stage 5B server tests, signed in
-// once per process, and raw requests with the status handed back. Nothing
-// here prints a token, an address or a credential.
+// The email test users (D-058) for the server tests, signed in once per
+// process, and raw requests with the status handed back. A and B are
+// required; C, the outsider of Stage 5C1, is optional. Nothing here prints a
+// token, an address or a credential.
 class RawServer(url: String, key: String) : SupabaseHttpAccountService(url, key) {
     class Raw(val status: Int, val body: String) {
         fun json(): JSONObject = try { JSONObject(body) } catch (e: Exception) { JSONObject() }
@@ -36,6 +37,8 @@ object TestUsers {
     lateinit var server: RawServer
     lateinit var a: Session
     lateinit var b: Session
+    var c: Session? = null
+        private set
 
     private fun arg(name: String): String {
         val b64 = InstrumentationRegistry.getArguments().getString(name + "_B64") ?: return ""
@@ -53,8 +56,17 @@ object TestUsers {
                 server = RawServer(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_ANON_KEY)
                 a = server.signInWithPassword(userA, passA)
                 b = server.signInWithPassword(userB, passB)
+                val userC = arg("TEST_USER_C"); val passC = arg("TEST_PASSWORD_C")
+                if (userC.isNotEmpty() && passC.isNotEmpty()) c = server.signInWithPassword(userC, passC)
             }
         }
         assumeTrue("no test users in the instrumentation arguments (D-058)", configured)
+    }
+
+    // The outsider, or the test is skipped.
+    fun ensureC(): Session {
+        ensure()
+        assumeTrue("no test user C in the instrumentation arguments", c != null)
+        return c!!
     }
 }

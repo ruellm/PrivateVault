@@ -32,16 +32,61 @@ class PeerProfile(
 
 class AccountException(val kind: Kind, val code: String?, message: String) : Exception(message) {
     enum class Kind { NotConfigured, Offline, Unauthorized, Conflict, Rejected, Unavailable, Protocol }
+
+    // The one-word message of a server function that refused before writing
+    // (Stage 5C1, D-090: errcode P0001), or null for any other failure.
+    val raisedWord: String? get() = if (code == "P0001") message else null
 }
 
 // One ICE server entry as the turn-credentials function returns it (Stage 5B,
 // docs/PHASE5B_DESIGN.md Section 7). The credential is a one-hour value.
 class IceServerSpec(val urls: List<String>, val username: String?, val credential: String?)
 
-// The wake function's answer (Section 8.2).
-enum class WakeOutcome { Sent, NoDevice, StaleDevice, RateLimited, NotConfigured, Failed }
-// detail: the upstream FCM status when the function answered 502 with one.
-class WakeResult(val outcome: WakeOutcome, val status: Int, val detail: Int = 0, val reason: String = "")
+// Stage 5C1 sharing (docs/PHASE5C1_DESIGN.md Section 5.3). Times are the
+// server's timestamptz text; Iso.ms turns one into wall clock ms.
+
+class ShareCreated(
+    val shareId: String, val recipientId: String, val recipientHandle: String, val recipientKey: ByteArray?,
+    val keyUpdatedAt: String?, val contactState: String, val contactNew: Boolean
+)
+
+class ContactRow(val otherId: String, val otherHandle: String, val state: String, val requestedByMe: Boolean, val createdAt: String, val updatedAt: String)
+
+class ShareRow(
+    val shareId: String, val recipientId: String, val recipientHandle: String, val createdAt: String, val revokedAt: String?,
+    val asked: Int, val viewed: Int, val lastRequestAt: String?, val viewingNow: Boolean
+)
+
+class SharedWithMe(val shareId: String, val ownerId: String, val ownerHandle: String, val ownerKey: ByteArray?, val keyUpdatedAt: String?, val createdAt: String)
+
+// One view_requests row as my_requests, my_pending_requests and
+// request_state return it. request_state has no id column, so id is the
+// argument; the requester gets null for viewCode, sid, requestTs and
+// requestSig.
+class RequestRow(
+    val id: String, val shareId: String, val ownerId: String?, val requesterId: String, val requesterHandle: String,
+    val requestedAt: String, val deliveredAt: String?, val answeredAt: String?, val sentAt: String?, val openedAt: String?,
+    val closedAt: String?, val outcome: String, val repeatCount: Int, val attempts: Int, val pushCount: Int,
+    val viewCode: String?, val sid: String?, val requestTs: Long?, val requestSig: String?
+) {
+    // The record label of D-092.
+    fun label(): String = when {
+        outcome == "viewed" -> "viewed"
+        sentAt != null && openedAt == null -> "sent, opening not confirmed"
+        else -> outcome
+    }
+}
+
+class AnswerResult(val status: String, val viewCode: String?, val requesterId: String?, val requesterHandle: String?, val sid: String?)
+
+class ViewCodeRow(val requestId: String, val shareId: String, val requesterHandle: String, val requestedAt: String, val openedAt: String?, val closedAt: String?, val outcome: String)
+
+// The request-view function's answer (Section 6.1): the HTTP status, the
+// error word (empty on 200), the request id when the row was written, the
+// status word of a cancel, and the retry-after seconds of a 429.
+class FunctionResult(val status: Int, val error: String, val requestId: String?, val statusWord: String, val retryAfterS: Int) {
+    val ok: Boolean get() = status == 200
+}
 
 interface AccountService {
     fun signInWithGoogleIdToken(idToken: String, rawNonce: String): Session
@@ -57,7 +102,51 @@ interface AccountService {
     fun registerDevice(session: Session, token: String)
     fun removeDevice(session: Session)
     fun turnCredentials(session: Session): List<IceServerSpec>
-    fun wake(session: Session, target: String, sid: String): WakeResult
+
+    // Stage 5C1 (docs/PHASE5C1_DESIGN.md Sections 5.3 and 6). A function that
+    // refuses before writing throws Rejected with raisedWord set.
+    fun createShare(session: Session, handle: String): ShareCreated
+    fun answerContact(session: Session, other: String, answer: String): String
+    fun myContacts(session: Session): List<ContactRow>
+    fun myShares(session: Session): List<ShareRow>
+    fun sharedWithMe(session: Session): List<SharedWithMe>
+    fun myRequests(session: Session, share: String): List<RequestRow>
+    fun myPendingRequests(session: Session): List<RequestRow>
+    fun requestState(session: Session, request: String): RequestRow?
+    fun findViewCode(session: Session, code: String): ViewCodeRow?
+    fun revokeShare(session: Session, share: String): Int
+    fun revokeAllShares(session: Session): Int
+    fun reportReceipt(session: Session, request: String): String
+    fun answerRequest(session: Session, request: String, answer: String): AnswerResult
+    fun cancelRequest(session: Session, request: String): String
+    fun reportSent(session: Session, request: String): String
+    fun reportOpened(session: Session, request: String): String
+    fun reportClosed(session: Session, request: String, word: String): String
+    // request-view actions. ts is the wall clock in ms, sig the base64 pv-req-1 signature.
+    fun viewRequest(session: Session, share: String, sid: String, ts: Long, sig: String): FunctionResult
+    fun viewRepush(session: Session, request: String): FunctionResult
+    fun viewRetry(session: Session, request: String, sid: String): FunctionResult
+    fun viewCancel(session: Session, request: String): FunctionResult
+    fun viewShared(session: Session, share: String): FunctionResult
+}
+
+// Server time text ("2026-12-31T19:35:17.438+00:00") to wall clock ms.
+object Iso {
+    fun ms(text: String?): Long {
+        if (text.isNullOrEmpty()) return 0L
+        return try {
+            java.time.OffsetDateTime.parse(text).toInstant().toEpochMilli()
+        } catch (e: java.time.format.DateTimeParseException) {
+            0L
+        }
+    }
+
+    // Local date and time for the record screens.
+    fun local(text: String?): String {
+        val t = ms(text)
+        if (t == 0L) return ""
+        return java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date(t))
+    }
 }
 
 // Handle rules of the schema, checked here before a request and enforced by

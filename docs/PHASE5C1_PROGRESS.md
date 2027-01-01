@@ -3,19 +3,192 @@
 Working log for Claude Code sessions. Updated after each milestone. Newest state first.
 Brief: `docs/PHASE5C1_BRIEF.md` (supplied by the developer).
 
-## Current state (2026-12-31)
+## Current state (2027-01-01)
 
-Milestones A, B and C done. The Milestone B checkpoint was approved with nineteen
-changes (design Section 3.1); the SQL passed two reviews (Section 3.2) and the function
-one (three fixes). `0004_sharing.sql` and `request-view` are live, `wake` is deleted,
-test user C exists. The Milestone C check script passed 190 of 190 against the deployed
-objects, including the real 5 and 10 minute rules (log item 9). Stopped before
-Milestone D; the Milestone A trial hooks stay until then.
+Milestones A to D done. Milestone D put the design on the phones: the record functions
+in the core (T1 22 of 22), the share record, the sharing screens, the inbox and the
+approval screen, the serving session with the in-memory session key, the recipient
+screens and viewer, revoke, block and erase, the debug actions of design Section 12, the
+T2 tests of Section 13, and one full share, approval and view by push between the Xiaomi
+and the emulator (log below). The T3 checklist has not started.
 
 Helper scripts and results under `build/p5c1/` (not committed): `t1.sh`, `t2-only.sh`,
-`t2-class.sh`, `emu-5c1.sh`, `emu-start-window.sh`, `phone-5c1.sh`, `wake.py` (obsolete:
-`wake` is deleted), `c-check.py` with `c-check-1.out` and `c-check-2.out`,
-`turn-check.py`, `d-all.sh`, `d-check.sh`, `manifest-check.py`.
+`t2-class.sh`, `emu-5c1.sh`, `emu-start-window.sh`, `phone-5c1.sh`, `c-check.py` with
+`c-check-1.out` and `c-check-2.out`, `turn-check.py`, `d-all.sh`, `d-check.sh`,
+`manifest-check.py`, the Milestone D build outputs `d-assemble*.out`, `t1d-*.log`,
+`t2-d*.log` and results. `wake.py` is obsolete (`wake` is deleted).
+
+## Milestone D log (2027-01-01)
+
+1. `git status` clean at `5801a98`. Archive before the removals (D-099): `D:\pv-phase5b\archive\`
+   with `README.md` (names commit `d007e74`), `scripts/` (every `build/p5b/*.sh` and `*.py`),
+   `sources/debug/` (`ServingKey.kt`, `DebugVideoProbes.kt`, `ScriptActivity.kt`),
+   `sources/main/` (`Sessions.kt`, `Serving.kt`, `MainActivity.kt`, `SignedMessages.kt`,
+   `Signaling.kt`), `sources/androidTest/ServerFunctionTest.kt`, `sources/functions/wake-index.ts`.
+   Removed (CP-8): `supabase/functions/wake/`, `ServingKey.kt`, `ShareTrial.kt`, the
+   `share_copy_trial` and `approval_trial` hooks in `DebugVideoProbes`, the after-unlock
+   hook in `LockActivity`, the wake tests in `ServerFunctionTest`, `connect=`,
+   `force_relay=1`, `payload_mb=`, `serve_status`, `serve_log_clear`, `serve_key_issue`,
+   `serve_key_clear` in `MainActivity` and `ScriptActivity`, `ConnectSession`,
+   `ServeSession`, `ServeStatus`, `ServeLog`, `ServingKeys`, `Topics.pair`,
+   `nativeIdentityKeypair` and `nativeIdentityAdopt` in the JNI bridge. `Upgrades.cleanServingKey`
+   removes the debug serving key files and the Keystore alias `pv_debug_serving` from an
+   old install once.
+2. Core: `pv_vault_record_store`, `pv_vault_record_load`, `pv_vault_record_remove` in
+   `src/vault_core/src/record.cpp` (name `[a-z0-9_]{1,32}`, not `identity`, 1 MiB cap,
+   `<name>.pvo.partial` then rename; `PV_ERR_BUFFER_TOO_SMALL` with the length);
+   `vault_destroy_files` removes every `*.pvo` and `*.pvo.partial` beside `vault.key`;
+   `tests/core/test_record.cpp`. T1 (`t1.sh d`, `t1d-run.out`): configure ok, **Debug
+   22 of 22, Release 22 of 22, 0 warnings** in both build logs. JNI: `nativeSessionKeypair`,
+   `nativeRecordStore`, `nativeRecordLoad`, `nativeRecordRemove`; `Vault.recordStore`,
+   `recordLoad`, `recordRemove`.
+3. Sharing: `ShareRecord` (design Section 9, header `PVSHARE1`, JSON, zeroed after each
+   write, loaded at unlock and dropped at lock by `PvApp`), `Shares` (lookup with the key
+   comparison of 8.7, `create` with the `shared` push, `revoke` record first, `revokeForObject`
+   before a delete, `flush` of pending revokes at unlock and vault screen start, `block`,
+   `answerContact`, `revokeAllBestEffort`), `ShareActivity` (contacts of the record and a
+   handle field, the changed-key question, the notification note once), `SharesActivity`
+   ("Shared by me", revoked greyed, find a view code), `ShareDetailActivity` (the record of
+   a share with the labels of D-092 and the viewing lengths, Revoke). `AccountService` and
+   `SupabaseHttpAccountService` gained the seventeen functions and the five actions of
+   `request-view` (`FunctionResult` with status, error word, request id, retry-after);
+   a `P0001` refusal maps to `Rejected` with the word as `raisedWord`. Erase: `LockController.preEraseHook`
+   calls `revoke_all_shares` before the lock on both erase paths; the sign-in flow calls
+   it when the vault has no record (D-093). `ViewerActivity` has Share, and its delete
+   revokes first; the scripted `delete_object=` does the same.
+4. Inbox, approval, session key, serving: `RequestInbox` (pushes and `my_pending_requests`
+   with the `sid`, receipt on a worker, the notification on channel "Requests" when no
+   screen can show the request, seen signatures, cancelled ids), `RequestReceiver` (the
+   renamed `WakeReceiver`: validates `view_request`, `view_retry`, `request_cancelled`,
+   `new_share`), `ApprovalActivity` (handle, photo at screen size, time, count from
+   `my_requests`; signature and not-seen check; prepares the scaled bitmap and the
+   certified session key on open; Allow, Deny, Revoke share, Stop, the viewing timer;
+   polls `request_state` every 5 s; "This share is not on this phone", "A request for
+   this photo could not be verified and was not shown"), `SessionKeys` (`pv-cert-2`, 10
+   minutes, guarded memory), `ViewSession` (prepare, wipe before Allow, allow with the
+   watermark and encoding, serve: join, `ready` every 2 s for 30 s, answer with size and
+   hash, send, `report_sent`, `opened` then `report_opened`, the 5 minute timer, `closed`
+   or channel loss then `report_closed`, `stop` controls, retry rounds, the result line to
+   `ViewLog`), `ServeService` (foreground dataSync, wake lock extended for the view).
+   `PvApp` owns the record, the shares and the inbox, routes a request to the approval
+   screen when unlocked with a screen in front (`canShowApproval`), posts the neutral
+   `new_share` notice otherwise, loads the record after each unlock and revokes everything
+   once when a signed-in vault has none.
+5. Recipient: `InboxActivity` ("Shared with me": contact requests with Accept, Decline,
+   Block; the shares; the contacts with Block or Unblock; refreshed on start and on a
+   `new_share` push; records owner keys on first sight), `RequestActivity` ("Waiting for
+   approval": key comparison, the notice once, `RequestSession`, cancel on Back, Home or
+   lock), `RecipientViewerActivity` (`FLAG_SECURE`, `setHideOverlayWindows`, timer, Close;
+   erases the bitmap on close, leaving, lock, 5 minutes, `stop`, channel loss),
+   `RequestSession` (signs `pv-req-1`, `request`, joins `view:<id>`, polls every 5 s,
+   repush at 12 s, rejoins, offer, hash check, `opened` and `closed`, retries). Manifest:
+   seven activities, `RequestReceiver`, version 0.11.0 code 11, and one permission lint
+   required for `setHideOverlayWindows`: `HIDE_OVERLAY_WINDOWS` (normal). Build gradle
+   passes `TEST_USER_C` and `TEST_PASSWORD_C`. `manifest-check.py` checks the permission
+   set, the exported set, the activity list and the two services.
+6. Fixture and sample: `tests/fixtures/exif/share_4000x3000.jpg` (synthetic 4000 by 3000,
+   Make, Model, Orientation 6, GPS IFD, thumbnail; `tests/tools/make_share_fixture.py`,
+   README updated). The watermarked sample is written by `ShareCopyTest` and pulled to
+   `build/p5c1/watermark_sample.jpg` (item 8).
+7. T2, emulator `Pixel_8_API_35`, about 15 minutes a full run; three full runs and two
+   class reruns, each failure read from the log before the next run.
+   Run 1 (`t2-only.sh d1`, `t2-d1.log`, `t2-d1-results.xml`): **153 tests, 10 failures,
+   1 skipped**, 672 s. Six were leak scans finding the watermark sample that
+   `ShareCopyTest` had left in the app files (`LeakScanTest`, `ViewerLeakTest`,
+   `VideoProbeTest`, `AudioCaptureTest`, `VideoCaptureTest`, `VideoViewerTest`); the
+   test now writes it, copies it out through a shell script pushed to
+   `/data/local/tmp` for the run, and deletes it. The other four were test faults:
+   `RateLimitAndBlockTest` met 429 before 403 because the one-minute rule runs before
+   the revoked check (now a second share with no earlier request);
+   `RequestReceiverTest` posted no notification because `POST_NOTIFICATIONS` was not
+   granted (granted through `UiAutomation` now); `ShareAccessTest` read the requester
+   handle from the requester view, where the design leaves it null (asserted on the
+   owner view now); `ShareRecordTest` expected `isLoaded` false after an absent record,
+   but an absent record counts as loaded by design (expectation fixed).
+   Run 2 (`t2-class.sh d2`, the eleven 5C1 classes): **33 tests, 1 failure**, 635 s:
+   `ShareCopyTest` could not write the sample into the test package files (ENOENT);
+   moved to the app files as above. `ShareCopyTest` alone afterwards: 4 of 4.
+   Run 3 (`t2-only.sh d3`, `t2-d3.log`, `t2-d3-results.xml`, emulator logcat
+   `t2-d3-logcat-tail.txt`): **153 tests, 2 failures, 1 skipped** (`LockBoundKeyTest`,
+   no secure lock screen), 924 s. All 33 5C1 tests passed. The failures:
+   `VideoViewerTest.galleryViewerDeleteAndSweep`, "Cannot run onActivity since Activity
+   has been destroyed already": the damaged-segment viewer was closed at 10:14:59.36,
+   the delete viewer was created at 10:15:00.26, and the 700 ms background lock of
+   D-020 fired in between (`lock: locking (background)` at 10:15:00.05), so the new
+   viewer went to `LockActivity`. The same mechanism as the 5B item 7 fix, at a launch
+   that fix did not cover; test-side fix only, `ensureUnlocked()` before the two viewer
+   launches that follow a scenario close. `VideoCaptureTest.recordPlayStopsAndOrphans`,
+   `CAMERA_ERROR` with 0 frames on the capture-screen recording: the goldfish camera
+   refused the output stream while the session was configured (`Unable to connect to
+   native window for stream 3: No such device (-19)`, then `Broken pipe`), the Stage
+   3E case recorded again at 5A and in Milestone A item 3.
+   Run 4 (`t2-class.sh d4 VideoCaptureTest,VideoViewerTest`, fresh emulator boot,
+   `t2-d4-logcat.txt`): **4 tests, 1 failure**, 436 s. `galleryViewerDeleteAndSweep`
+   passed. `recordPlayStopsAndOrphans` failed at the same step, this time "timed out
+   waiting for the recording to start": the same camera refusal (`createSurfaceFromGbp:
+   Failed to query Surface width: No such device (-19)`) while the audio permission
+   dialog paused the capture screen, so the scripted recording ended with
+   `CAMERA_ERROR` in 3.6 s and `isRecording` never became true.
+   Run 5 (`t2-class.sh d5 VideoCaptureTest`, one deliberate rerun after the cause was
+   read twice): **2 of 2 passed**, 249 s. Every test of the suite has passed in run 3,
+   run 4 or run 5; no test failed for a code reason after run 1.
+8. Watermarked sample pulled from the app files after `ShareCopyTest` alone
+   (`adb pull` of the copy in `/data/local/tmp`): `build/p5c1/watermark_sample.jpg`,
+   1920 by 2560 from the 4000 by 3000 fixture turned upright, 253 424 bytes, JPEG with
+   JFIF only, the tiled diagonal mark `@someone  2026-01-01 20:00  ABCDEF`. Path given to
+   the developer. The first copy through `adb shell run-as ... cat` was damaged by the
+   Windows shell; `exec-out` or `adb pull` is needed for binary output.
+
+9. Manifest check on the three variants built after the changes (`d-manifest-*.txt`,
+   `manifest-check.py`): debug 11 permissions, 20 activities, 8 services, 2 receivers,
+   no provider, exported set `FirebaseInstanceIdReceiver`, `LockActivity`,
+   `ScriptActivity`; benchmark and release 18 activities, exported set without
+   `ScriptActivity`; the two services `ServeService` and `RequestReceiver`; PASS on all
+   three. Secret scan of the diff and the new files (JWT shape, addresses, dotted
+   numbers, API keys): nothing.
+10. Full share by push, Xiaomi owner `@drulz` (debug 0.11.0 over the kept vault,
+   mobile data on, Wi-Fi) to emulator recipient `@drulz_emu` (fresh vault,
+   Google sign-in by uiautomator taps, key published, device registered, notifications
+   granted), local relay running, TURN check passed (credential shape, `TURN_HOST`
+   literal equal to the Wi-Fi address, allocation ok). Logs `D-share-phone-phone.txt`,
+   `D-emu-accept.txt`, `D-emu-view.txt`. Owner tapped Gallery, a photo, Share, typed
+   the handle, Share: `share: created 4c8fcee7 contact pending (new request)`,
+   `push sent`. Emulator `inbox`: `contact @drulz pending`; `contact=accept:drulz`:
+   `accepted`; `inbox`: the share listed. Emulator `view=4c8fcee7` (hold 3000 ms):
+   `request: ba2786cb sent at 1761 ms`. Phone: `push: priority 1 original 1 age -432 ms
+   type view_request`, `inbox: receipt ba2786cb ok`, `view: prepared ba2786cb 2560x1920
+   from 3264x2448`; the approval screen showed the request and the owner tapped Allow:
+   `joined at 16125 ms`, `ready sent at 16760`, `offer at 17071`, ICE connected,
+   `channel open at 17879`, `556214 bytes sent at 18020 ms, 0 stalls`, `report_sent ok`,
+   `opened at 18358`, `report_opened viewed`, `report_closed closed`, result
+   `duration=2830 attempts=1 path=wifi:relay/srflx udp relay-udp rtt=5ms outcome=viewed`.
+   Emulator: `owner ready at 19223 ms`, `answer at 20200 ms, copy 556214 bytes`,
+   `channel open at 20259`, `copy verified at 20627 ms, attempts 1, path wifi:srflx/relay
+   udp rtt=7ms`, `viewer: opened 1080x810`, `report_opened viewed`, `closed (hold) after
+   3004 ms`, `report_closed viewed -> closed`, `result req=ba2786cb outcome=closed`.
+   Two log faults seen in the run and fixed afterwards, build and lint rerun (item 11):
+   the scripted `view=` line printed an empty outcome because the request screen
+   finished with the session's outcome before `report_closed` had set it (now "closed"
+   when empty); the owner's result line had `receipt=none` because the receipt is
+   reported before the session exists (the inbox now keeps the push arrival and receipt
+   times, the session starts its clock at the push arrival and takes the receipt time
+   from the inbox; design Section 8.5 says so).
+11. Debug, test APK and lint after item 10 (`build-d-final.log`): BUILD SUCCESSFUL, lint 0 errors 129 warnings.
+   Relay, emulator and Gradle daemons stopped. `git status` and `git diff` read: the
+   expected changes only, no secret, token, address or email.
+
+Suggested commit message for Milestone D (not committed, git is read-only here):
+
+```
+Phase 5C1: photo sharing on the phones (Milestone D)
+
+Core record functions and erase of every record file; share record,
+sharing screens, inbox and approval screen, session key and serving,
+recipient screens and viewer, revoke, block and erase; 5B connect code
+and serving key removed (archived outside the tree); T1 22 of 22, T2
+153 tests green across runs 3 to 5 with two emulator-only failures read
+from the logs; one share, approval and view by push between two devices.
+```
 
 ## Milestone A log (2026-12-31)
 

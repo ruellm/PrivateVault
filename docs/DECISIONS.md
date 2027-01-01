@@ -1125,3 +1125,195 @@ The first group of cells never met this because the phone was in use all evening
 Alternatives: sending the Realtime `access_token` refresh event after the join (the
 join itself still has to carry a valid token).
 
+
+## D-074 Sharing schema behind functions only (2027-01-01, Stage 5C1 Milestone B, checkpoint change 1)
+
+Choice: `contacts`, `shares` and `view_requests` carry no grant of any kind for `anon`
+or `authenticated`, with row-level security on and no policy. Every client read and
+write is a `security definer` function with a fixed column list: owner lists, the
+recipient's "shared with me", the request state, the records.
+
+Why: both users are the role `authenticated`, so column grants cannot tell the owner
+from the recipient; a function can.
+
+Alternatives: per-column grants with row policies (the same columns for both sides).
+
+## D-075 `request-view` Edge Function replaces `wake` (2027-01-01, Stage 5C1)
+
+Choice: one function with the actions `request`, `repush`, `retry`, `cancel` and
+`shared`; it reaches the database through service-role claim functions only and pushes
+through FCM. `wake` and its tables are dropped.
+
+Alternatives: keeping `wake` beside a new function (two push paths to secure).
+
+## D-076 Realtime topic per request with a plpgsql helper (2027-01-01, Stage 5C1, checkpoint changes 2 and 3; SQL review 9)
+
+Choice: the topic is `view:<request id>`. The two `realtime.messages` policies call
+`view_topic_allowed(topic)`, a `security definer` plpgsql function that tests the topic
+pattern and returns false before any cast, then admits the owner and the requester of a
+request that is `pending`, `allowed` or `viewed`.
+
+Why: a WHERE clause does not promise the order of its conditions; plpgsql does.
+
+Alternatives: the 5B pair topic (admits a pair without a request).
+
+## D-077 Request signature `pv-req-1` (2027-01-01, Stage 5C1, checkpoint change 3)
+
+Choice: the recipient signs `pv-req-1`, the share id, its own id, the `sid` and a
+timestamp with its identity key; the server stores the signature on the row; the owner
+app verifies it against the key recorded for that contact, within 5 minutes of
+`requested_at`, and refuses a signature it has seen before.
+
+Why: a stolen session token can call the function but cannot sign.
+
+## D-078 Encrypted share record `shares.pvo` (2027-01-01, Stage 5C1, checkpoint item CP-4)
+
+Choice: a named record under the VMK beside `identity.pvo`, written by the core through
+`pv_vault_record_store`, `pv_vault_record_load` and `pv_vault_record_remove`, removed by
+erase with every other `*.pvo`. It holds the share to object links, the contact keys,
+the pending revokes and the notice flag.
+
+Alternatives: the `objects/` directory (the gallery, the sweep and verify would see it).
+
+## D-079 Session key in memory with a per-request certificate (2027-01-01, Stage 5C1)
+
+Choice: the owner's serving key pair is made in guarded memory when the approval screen
+opens and certified by the identity key for one request id and 10 minutes (`pv-cert-2`,
+which names the request). The debug on-disk serving key of D-068 is removed and cleaned
+from old installs once.
+
+Why: the identity key needs the vault; the serving session must outlive a lock after
+Allow without it.
+
+## D-080 The copy (2027-01-01, Stage 5C1)
+
+Choice: decode, apply the orientation, scale to at most 2560 px on the long side, draw
+the diagonal watermark (handle, date and time, view code), encode JPEG quality 85 with
+no metadata, all in memory. The scaled bitmap is made when the approval screen opens,
+the watermark and the encoding after Allow.
+
+## D-081 The view code comes from the server (2027-01-01, Stage 5C1)
+
+Choice: `answer_request` generates 6 characters from a 31-letter alphabet, unique, at
+Allow; it is returned to the owner, drawn into the copy and stored on the row, so a
+code seen on a copy finds its viewing.
+
+## D-082 Data channel framing (2027-01-01, Stage 5C1)
+
+Choice: binary frames are the copy, text frames are the controls `opened`, `closed` and
+`stop`; no second signature inside the DTLS channel.
+
+## D-083 State changes by time are applied on read (2027-01-01, Stage 5C1, checkpoint items CP-2 and changes 5 and 8; SQL review 8)
+
+Choice: a `pending` row older than 5 minutes becomes `missed`, an `allowed` row not
+opened 10 minutes after Allow becomes `failed`, applied when the caller reads its own
+rows or the one request read. No scheduler, and no function that moves `requested_at`;
+the two rules are tested once with the real 5 minutes.
+
+Alternatives: pg_cron (a new dependency).
+
+## D-084 Retry window (2027-01-01, Stage 5C1)
+
+Choice: a failed delivery reuses the approval for 2 minutes after Allow, at most three
+attempts; the owner's copy and session key live until `opened` arrives or 10 minutes
+pass; a retry on a revoked share is refused.
+
+## D-085 Blocked, declined and unknown look the same to the sharer (2027-01-01, Stage 5C1; SQL review 1 and 2)
+
+Choice: `create_share` answers `not_available` in all three cases; the blocked person's
+contact row reads `declined`. A block is a flag per side, kept apart from the request
+state (`none`, `pending`, `accepted`, `declined`), and a contact row is never deleted.
+
+Why: deleting the row on unblock let a declined sharer ask again and reset the daily
+count; one stored blocker lost the other's block.
+
+## D-086 Revoke takes effect on the phone first (2027-01-01, Stage 5C1, checkpoint change 9)
+
+Choice: the record is marked, open views to that share stop and pending requests leave
+the inbox; then `revoke_share` is called and retried at every unlock and vault screen
+start until it succeeds. The server ends `pending` rows and `allowed` rows not yet
+opened as `cancelled`, and records later requests as `refused_revoked` without a push.
+
+## D-087 Approval screen route (2027-01-01, Stage 5C1)
+
+Choice: unlocked and in the foreground, the visible activity opens the approval screen;
+otherwise a notification without handle or photo opens the lock screen, which routes on
+after the PIN. Every unlock fetches the pending requests, with their `sid`, from the
+server, so a request survives the death of the owner's process.
+
+## D-088 Version 0.11.0, no new library (2027-01-01, Stage 5C1)
+
+Choice: version code 11; Kotlin, AGP, Gradle and the dependency list unchanged; the
+scripted actions of the design Section 12 drive T2 and T3.
+
+## D-089 A third email test user (2027-01-01, Stage 5C1)
+
+Choice: `TEST_USER_C` and `TEST_PASSWORD_C` in `secrets.properties`, the outsider of the
+access tests; the tests that need it are skipped with the reason when it is absent.
+
+## D-090 A function raises only before it has written (2027-01-01, Stage 5C1; SQL review 6)
+
+Choice: a server function that changes state returns a status word; it raises
+(`P0001`, one word) only when nothing was written. `answer_request` returns `expired`
+after marking the row `missed` instead of raising.
+
+Why: an update followed by a raise is rolled back.
+
+## D-091 `request_claim` locks the share row (2027-01-01, Stage 5C1, checkpoint change 7)
+
+Choice: two requests at once on one share run one after the other; a new request
+cancels an older `pending` one of the same share; the one-minute limit and
+`repeat_count` apply to `refused_revoked` rows as to the others.
+
+## D-092 `sent_at`, both sides report `opened`, the owner's `closed_at` wins (2027-01-01, Stage 5C1, checkpoint changes 4 and 5; SQL review 4, 5 and 6)
+
+Choice: the owner's phone reports `sent` when every byte is out, accepted for any row
+that was allowed once; a row with `sent_at` and no `opened_at` reads "sent, opening not
+confirmed" whatever the recipient reported. The owner's service also reports `opened`
+when the message arrives on the channel and `closed` when the channel ends; the owner's
+`closed_at` replaces the requester's, so the recipient cannot shorten the recorded time.
+
+## D-093 `revoke_all_shares` needs no record (2027-01-01, Stage 5C1, checkpoint change 11)
+
+Choice: erase calls it before the files go, also from the lock screen (the account
+session lives outside the vault); so does a sign-in whose unlocked vault has no share
+record. Best effort while online.
+
+Why: a share must not outlive the record that names its object.
+
+## D-094 Blocks revoke and cancel (2027-01-01, Stage 5C1, checkpoint change 10)
+
+Choice: a block by the owner revokes every share to the blocked person on the server
+and stops an open view; a block by the recipient cancels their pending requests;
+sharing and requesting need both block flags off.
+
+## D-095 One share and one push while pending, 20 contact requests a day (2027-01-01, Stage 5C1, checkpoint change 12; SQL review 3 and 7)
+
+Choice: while a contact request is `pending`, one active share and one push for the
+whole request, revoked shares counted; at most 20 new contact requests per user per
+day, counted on `requested_at`; a share back while the other side's request is pending
+accepts it.
+
+## D-096 Prepare at the approval screen, wipe before Allow (2027-01-01, Stage 5C1, checkpoint change 13)
+
+Choice: the approval screen prepares what needs the vault, the scaled photo and the
+certified session key, when it opens; Deny, a cancel, `missed` or a lock before Allow
+wipes both; after Allow the server call, the watermark and the encoding need no vault,
+so a lock does not stop the view.
+
+## D-097 `ready` every 2 s for 30 s, the recipient rejoins (2027-01-01, Stage 5C1, checkpoint change 14)
+
+Choice: after Allow the owner repeats `ready` every 2 s until the offer arrives or 30 s
+pass; the recipient rejoins the topic when its socket drops while waiting, up to three
+times.
+
+## D-098 No signed `status denied`; polling (2027-01-01, Stage 5C1, checkpoint changes 15 and 17)
+
+Choice: a denied request has no channel; the recipient learns a denial, a cancel or a
+`missed` by polling `request_state` every 5 s; the cancel push has normal priority.
+
+## D-099 The 5B connect code is archived before removal (2027-01-01, Stage 5C1, checkpoint change 18)
+
+Choice: `build/p5b/` scripts and the 5B debug and main sources at commit `d007e74` are
+copied to `D:\pv-phase5b\archive` before `connect=`, the serving key, `wake` and the
+cells scripts leave the tree. They are needed for the mobile-data tests before launch.

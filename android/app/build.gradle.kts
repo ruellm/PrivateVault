@@ -31,8 +31,8 @@ android {
         applicationId = "com.privatevault.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.10.0"
+        versionCode = 11
+        versionName = "0.11.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "SUPABASE_URL", secret("SUPABASE_URL"))
@@ -47,7 +47,7 @@ android {
         // The two email test users for the instrumented tests against the
         // project (D-058) travel as instrumentation arguments, base64 so the
         // shell passes any character; they are never in an APK.
-        for (name in listOf("TEST_USER_A", "TEST_PASSWORD_A", "TEST_USER_B", "TEST_PASSWORD_B")) {
+        for (name in listOf("TEST_USER_A", "TEST_PASSWORD_A", "TEST_USER_B", "TEST_PASSWORD_B", "TEST_USER_C", "TEST_PASSWORD_C")) {
             val value = (secrets.getProperty(name) ?: "").trim()
             testInstrumentationRunnerArguments[name + "_B64"] = Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
         }

@@ -1909,47 +1909,98 @@ Java_com_privatevault_app_NativeBridge_nativeIdentityFree(JNIEnv*, jclass, jlong
     }
 }
 
-// Phase 5B serving key (docs/PHASE5B_DESIGN.md Section 11). A fresh key pair
-// into Java buffers: the secret key of a serving key is stored outside the
-// vault by the debug build, so it has to cross. Never used for the identity key.
+// Phase 5C1 session key (docs/PHASE5C1_DESIGN.md Section 8.4): a fresh key
+// pair whose secret stays in guarded memory behind a handle for
+// nativeIdentitySign, given back to nativeIdentityFree. Only the public key
+// crosses into Java. Never used for the identity key.
 JNIEXPORT jint JNICALL
-Java_com_privatevault_app_NativeBridge_nativeIdentityKeypair(JNIEnv* env, jclass, jbyteArray public_out,
-                                                             jbyteArray secret_out) {
-    if (!public_out || env->GetArrayLength(public_out) != PV_IDENTITY_PUBLIC_BYTES || !secret_out ||
-        env->GetArrayLength(secret_out) != PV_IDENTITY_SECRET_BYTES) {
-        return PV_ERR_INVALID_ARGUMENT;
-    }
-    uint8_t pk[PV_IDENTITY_PUBLIC_BYTES];
-    uint8_t sk[PV_IDENTITY_SECRET_BYTES];
-    int rc = pv_identity_keypair(pk, sk);
-    if (rc == PV_OK) {
-        put_bytes(env, public_out, pk, sizeof(pk));
-        put_bytes(env, secret_out, sk, sizeof(sk));
-    }
-    sodium_memzero(sk, sizeof(sk));
-    return rc;
-}
-
-// Copies a 64-byte secret key into guarded memory and returns a handle for
-// nativeIdentitySign, given back to nativeIdentityFree.
-JNIEXPORT jint JNICALL
-Java_com_privatevault_app_NativeBridge_nativeIdentityAdopt(JNIEnv* env, jclass, jbyteArray secret,
-                                                           jlongArray key_out) {
-    std::vector<uint8_t> sk;
-    if (!copy_bytes(env, secret, PV_IDENTITY_SECRET_BYTES, sk) || !key_out || env->GetArrayLength(key_out) < 1) {
+Java_com_privatevault_app_NativeBridge_nativeSessionKeypair(JNIEnv* env, jclass, jbyteArray public_out,
+                                                            jlongArray key_out) {
+    if (!public_out || env->GetArrayLength(public_out) != PV_IDENTITY_PUBLIC_BYTES || !key_out ||
+        env->GetArrayLength(key_out) < 1) {
         return PV_ERR_INVALID_ARGUMENT;
     }
     void* mem = nullptr;
     int rc = pv_secure_alloc(PV_IDENTITY_SECRET_BYTES, &mem);
     if (rc != PV_OK) {
-        sodium_memzero(sk.data(), sk.size());
         return rc;
     }
-    memcpy(mem, sk.data(), PV_IDENTITY_SECRET_BYTES);
-    sodium_memzero(sk.data(), sk.size());
+    uint8_t pk[PV_IDENTITY_PUBLIC_BYTES];
+    rc = pv_identity_keypair(pk, static_cast<uint8_t*>(mem));
+    if (rc != PV_OK) {
+        pv_secure_free(mem, PV_IDENTITY_SECRET_BYTES);
+        return rc;
+    }
+    put_bytes(env, public_out, pk, sizeof(pk));
     jlong h = static_cast<jlong>(reinterpret_cast<intptr_t>(mem));
     env->SetLongArrayRegion(key_out, 0, 1, &h);
     return PV_OK;
+}
+
+// Phase 5C1 named records beside vault.key (docs/PHASE5C1_DESIGN.md
+// Section 9). The record bytes cross as Java arrays; the caller zeroes them.
+
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeRecordStore(JNIEnv* env, jclass, jlong handle, jstring name,
+                                                         jbyteArray data) {
+    std::vector<uint8_t> d;
+    if (!name || !copy_bytes(env, data, 0, d)) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    const char* n = env->GetStringUTFChars(name, nullptr);
+    if (!n) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    int rc = pv_vault_record_store(handle_to_vault(handle), n, d.data(), d.size());
+    env->ReleaseStringUTFChars(name, n);
+    sodium_memzero(d.data(), d.size());
+    return rc;
+}
+
+// Returns the record bytes, or null with the status in status_out[0]
+// (PV_ERR_NOT_FOUND for a missing record).
+JNIEXPORT jbyteArray JNICALL
+Java_com_privatevault_app_NativeBridge_nativeRecordLoad(JNIEnv* env, jclass, jlong handle, jstring name,
+                                                        jintArray status_out) {
+    if (!status_out || env->GetArrayLength(status_out) < 1) {
+        return nullptr;
+    }
+    jint status = PV_ERR_INVALID_ARGUMENT;
+    jbyteArray out = nullptr;
+    if (name) {
+        const char* n = env->GetStringUTFChars(name, nullptr);
+        if (n) {
+            std::vector<uint8_t> buf(PV_RECORD_MAX_BYTES);
+            size_t len = 0;
+            status = pv_vault_record_load(handle_to_vault(handle), n, buf.data(), buf.size(), &len);
+            env->ReleaseStringUTFChars(name, n);
+            if (status == PV_OK) {
+                out = env->NewByteArray(static_cast<jsize>(len));
+                if (out) {
+                    env->SetByteArrayRegion(out, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte*>(buf.data()));
+                } else {
+                    status = PV_ERR_OUT_OF_MEMORY;
+                }
+            }
+            sodium_memzero(buf.data(), buf.size());
+        }
+    }
+    env->SetIntArrayRegion(status_out, 0, 1, &status);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_privatevault_app_NativeBridge_nativeRecordRemove(JNIEnv* env, jclass, jlong handle, jstring name) {
+    if (!name) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    const char* n = env->GetStringUTFChars(name, nullptr);
+    if (!n) {
+        return PV_ERR_INVALID_ARGUMENT;
+    }
+    int rc = pv_vault_record_remove(handle_to_vault(handle), n);
+    env->ReleaseStringUTFChars(name, n);
+    return rc;
 }
 
 }

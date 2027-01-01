@@ -50,6 +50,9 @@ class LoopbackChannelTest {
         override fun onChannelClosed() { closed.countDown() }
         override fun onIceFailed() { iceFailed.countDown() }
         override fun onPayloadComplete(size: Long, sha256Hex: String) { done.add(size to sha256Hex) }
+        override fun onControl(text: String) { controls.add(text) }
+        override fun onIceDisconnected(disconnected: Boolean) {}
+        val controls = LinkedBlockingQueue<String>()
     }
 
     private fun transfer(size: Int, flipAnnouncedHash: Boolean): String {

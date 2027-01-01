@@ -759,8 +759,10 @@ reports `failed` and asks again later.
 
 The owner's result line for each view goes to logcat and to `files/debug/view_log.txt` in
 the debug build (replacing `serve_log.txt`): request id prefix, sid prefix, the timings
-(push to receipt, Allow to ready, ready to channel open, channel open to sent, sent to
-opened, view duration), path, outcome word. Nothing else.
+in ms from the push arrival (receipt reported, ready sent, channel open, copy sent,
+opened; and the view duration), attempts, path, outcome word. Nothing else. A request
+found by fetch rather than push counts from the approval screen opening, with no
+receipt time.
 
 ### 8.6 Revoke, block, erase (D-086, D-093, D-094)
 
@@ -863,9 +865,12 @@ sweep, `verify_all` and delete never see it; the media type list stays 1, 2, 3).
 - Manifest: `ApprovalActivity`, `ShareActivity`, `SharesActivity` ("Shared by me"),
   `ShareDetailActivity`, `InboxActivity`, `RequestActivity`, `RecipientViewerActivity`,
   none exported. `ServeService` and the receiver stay as declared (the receiver class is
-  renamed `RequestReceiver`). Permissions unchanged. The exported components stay
+  renamed `RequestReceiver`). One permission added in Milestone D:
+  `HIDE_OVERLAY_WINDOWS` (normal, granted at install), which lint requires for
+  `setHideOverlayWindows` in the recipient viewer. The exported components stay
   `LockActivity` and `FirebaseInstanceIdReceiver` (debug also `ScriptActivity`);
-  `manifest-check.py` is updated for the activity list.
+  `manifest-check.py` is updated for the permission, the activity list and the
+  two services.
 - `supabase/functions/wake/` is deleted; `supabase/functions/request-view/index.ts`
   added; `supabase/migrations/0004_sharing.sql` added.
 

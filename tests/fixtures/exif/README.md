@@ -25,3 +25,20 @@ TEST ONLY. Synthetic images; nothing here is a secret or a capture.
 The instrumented test `ViewerLoaderTest` wraps each fixture in an item header with rotation
 0, 90, 180, and 270 and checks where the red square lands after the orientation rule of
 `docs/PHASE3B_DESIGN.md` Section 5.2. The committed files are the reference.
+
+## Share copy fixture (Stage 5C1)
+
+- `share_4000x3000.jpg`: 4000x3000 pixels, flat synthetic shapes (a blue band, a green band, a
+  yellow disc, a brown house shape) with a 400x400 red square (220, 30, 30) at the top left of
+  the stored pixels, JPEG quality 80, plus a hand-built APP1 Exif segment after SOI: Make
+  `PV Synthetic`, Model `Fixture Camera 5C1`, Orientation 6, DateTime, a GPS IFD with a made-up
+  position, and an IFD1 thumbnail (`base.jpg`). The base picture was drawn once with .NET
+  `System.Drawing` (same pattern as `base.jpg`, 4000x3000, `FillRectangle`, `FillEllipse`,
+  `FillPolygon`, quality 80) into `share_base.jpg`, then `tests/tools/make_share_fixture.py
+  tests/fixtures/exif` wrote the fixture beside it; `share_base.jpg` is not kept. The committed
+  file is the reference. No text, no real place, no real device: the Make, Model and position
+  are invented.
+
+The instrumented test `ShareCopyTest` makes the watermarked copy from it and checks the size,
+the orientation (the red square lands at the top right), the absence of every APP segment but
+JFIF, and that the watermark changed enough pixels (docs/PHASE5C1_DESIGN.md Section 13).

@@ -99,6 +99,11 @@ class ViewerActivity : Activity(), LockController.Listener {
             setOnClickListener { confirm.visibility = View.VISIBLE }
         }
         buttons.addView(deleteButton)
+        // Stage 5C1: share this photo (docs/PHASE5C1_DESIGN.md 4.1).
+        buttons.addView(Button(this).apply {
+            text = "Share"
+            setOnClickListener { startActivity(Intent(this@ViewerActivity, ShareActivity::class.java).putExtra(ShareActivity.EXTRA_ID, hex)) }
+        })
         root.addView(buttons)
         confirm = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -186,6 +191,9 @@ class ViewerActivity : Activity(), LockController.Listener {
         deleteButton.isEnabled = false
         PhotoLoader.executor.execute {
             val v = vaults.vault
+            // Shares of the photo end before the object goes (5C1 4.3).
+            val revoked = PvApp.of(this).shares.revokeForObject(hex)
+            if (revoked > 0) Log.i(TAG, "viewer: delete $hex revoked $revoked shares")
             val rc = v?.deleteObject(id) ?: NativeBridge.ERR_CANCELLED
             main.post {
                 Log.i(TAG, "viewer: delete $hex ${NativeBridge.errorName(rc)}")

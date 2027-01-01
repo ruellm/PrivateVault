@@ -310,6 +310,9 @@ class VideoViewerTest {
         // A damaged segment: playback stops at it with no frame from it.
         val seg1Id = seg1.id
         flipByte(seg1Id, 128 + 10)
+        // The locked viewer above was closed through EmptyActivity, which
+        // restarts the background timer; let it pass before the next launch.
+        ensureUnlocked()
         var act3: VideoActivity? = null
         launchVideo(hex).use { s ->
             s.onActivity { act3 = it }
@@ -325,6 +328,7 @@ class VideoViewerTest {
         flipByte(seg1Id, 128 + 10)
 
         // Delete from the viewer: index and every segment gone.
+        ensureUnlocked()
         var act4: VideoActivity? = null
         val s4 = launchVideo(hex)
         s4.onActivity { act4 = it }

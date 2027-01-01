@@ -63,9 +63,6 @@ class DebugVideoProbes : VideoProbeRunner {
             when {
                 name.startsWith("readback=") -> Readback.run(name.substringAfter('='), vault, say)
                 name.startsWith("av_sync=") -> AvSync.run(name.substringAfter('='), vault, say)
-                // Stage 5C1 Milestone A trial.
-                name.startsWith("share_copy_trial") -> ShareTrial.copyTrial(vault, name.substringAfter('=', ""), say)
-                name == "approval_trial" -> ShareTrial.approvalTrial(vault, say)
                 else -> say("$name: unknown probe")
             }
         }

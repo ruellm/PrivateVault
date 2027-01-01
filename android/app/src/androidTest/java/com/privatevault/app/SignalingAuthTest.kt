@@ -13,12 +13,13 @@ import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
-// T2 against the real project: the Realtime policies of 0003_signaling.sql
-// (docs/PHASE5B_DESIGN.md Section 5). Private channels only; the topic must
-// name the caller. Logs carry status words only.
+// T2 against the real project: the Realtime policies of 0004_sharing.sql
+// (docs/PHASE5C1_DESIGN.md Section 7.1). Private channels only; the topic
+// names a view request the caller is part of. Logs carry status words only.
 @RunWith(AndroidJUnit4::class)
 class SignalingAuthTest {
     private lateinit var signaling: RealtimeSignalingService
+    private lateinit var requestId: String
 
     private class Inbox : SignalingListener {
         val messages = LinkedBlockingQueue<JSONObject>()
@@ -29,19 +30,23 @@ class SignalingAuthTest {
 
     @Before
     fun setUp() {
-        TestUsers.ensure()
+        ShareTestSupport.ensureProfiles()
+        ShareTestSupport.clearDevices()
         signaling = RealtimeSignalingService(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_ANON_KEY)
+        val share = ShareTestSupport.freshShare(TestUsers.a, TestUsers.b)
+        val r = ShareTestSupport.request(TestUsers.b, share.shareId)
+        assertNotNull(r.error, r.requestId)
+        requestId = r.requestId!!
     }
 
     @Test
-    fun pairTopicIsSortedAndLowercase() {
-        assertEquals("pair:a:b", Topics.pair("B", "a"))
-        assertEquals("pair:a:b", Topics.pair("a", "b"))
+    fun viewTopicIsLowercase() {
+        assertEquals("view:abc-def", Topics.view("ABC-DEF"))
     }
 
     @Test
-    fun bothUsersJoinTheirPairAndABroadcastArrives() {
-        val topic = Topics.pair(TestUsers.a.userId, TestUsers.b.userId)
+    fun ownerAndRequesterJoinAndABroadcastArrives() {
+        val topic = Topics.view(requestId)
         val inA = Inbox(); val inB = Inbox()
         val chA = signaling.join(TestUsers.a, topic, inA)
         try {
@@ -63,39 +68,35 @@ class SignalingAuthTest {
         assertTrue(inA.closed.isEmpty() || inA.closed.peek().startsWith("socket closed"))
     }
 
-    @Test
-    fun topicWithoutTheCallerIsRefused() {
-        val topic = Topics.pair(TestUsers.b.userId, UUID.randomUUID().toString())
+    private fun refused(session: Session, topic: String, what: String) {
         try {
-            signaling.join(TestUsers.a, topic, Inbox()).leave()
-            fail("joined a pair that does not name the caller")
+            signaling.join(session, topic, Inbox()).leave()
+            fail("joined $what")
         } catch (e: SignalingException) {
             assertTrue(e.kind.name, e.kind == SignalingException.Kind.NotAllowed || e.kind == SignalingException.Kind.Unauthorized)
         }
     }
 
-    // The policy checks the prefix and that one of the two slots names the
-    // caller; pair:<own id> alone passes it, which only the caller can join.
     @Test
-    fun otherPrefixIsRefused() {
-        try {
-            signaling.join(TestUsers.a, "room:" + TestUsers.a.userId + ":" + TestUsers.b.userId, Inbox()).leave()
-            fail("joined a topic outside the pair prefix")
-        } catch (e: SignalingException) {
-            assertTrue(e.kind.name, e.kind == SignalingException.Kind.NotAllowed || e.kind == SignalingException.Kind.Unauthorized)
-        }
+    fun outsidersAndOtherTopicsAreRefused() {
+        refused(TestUsers.a, Topics.view(UUID.randomUUID().toString()), "a request that does not exist")
+        refused(TestUsers.a, "view:junk", "a malformed view topic")
+        refused(TestUsers.a, "pair:" + TestUsers.a.userId + ":" + TestUsers.b.userId, "the 5B pair topic")
+        refused(TestUsers.a, Topics.view(requestId) + ":x", "a topic with a tail")
+        TestUsers.c?.let { refused(it, Topics.view(requestId), "as the outsider") }
+    }
+
+    @Test
+    fun deniedRequestTopicIsRefused() {
+        assertEquals("denied", ShareTestSupport.service.answerRequest(TestUsers.a, requestId, "denied").status)
+        refused(TestUsers.b, Topics.view(requestId), "the topic of a denied request")
     }
 
     @Test
     fun publishableKeyAloneIsRefused() {
-        val topic = Topics.pair(TestUsers.a.userId, TestUsers.b.userId)
+        val topic = Topics.view(requestId)
         val anon = Session(BuildConfig.SUPABASE_ANON_KEY, "", Long.MAX_VALUE, TestUsers.a.userId)
-        try {
-            signaling.join(anon, topic, Inbox()).leave()
-            fail("joined with the publishable key as the token")
-        } catch (e: SignalingException) {
-            assertTrue(e.kind.name, e.kind == SignalingException.Kind.NotAllowed || e.kind == SignalingException.Kind.Unauthorized)
-        }
+        refused(anon, topic, "with the publishable key as the token")
         val empty = Session("", "", Long.MAX_VALUE, TestUsers.a.userId)
         try {
             signaling.join(empty, topic, Inbox()).leave()

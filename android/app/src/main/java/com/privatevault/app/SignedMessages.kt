@@ -5,11 +5,13 @@ import org.json.JSONException
 import org.json.JSONObject
 
 // Signed signaling messages (Stage 5B, docs/PHASE5B_DESIGN.md Section 6) and
-// the serving key certificate (Section 11). Signing is Ed25519 through the
-// core; nothing here logs message content.
+// the session key certificate of Stage 5C1 (docs/PHASE5C1_DESIGN.md Section
+// 8.4, pv-cert-2). Signing is Ed25519 through the core; nothing here logs
+// message content.
 
 // Something that signs with a 32-byte Ed25519 public key behind it: the
-// identity key while the vault is open, or a certified serving key.
+// identity key while the vault is open, or a session key certified for one
+// request.
 interface MessageSigner {
     val publicKey: ByteArray
     fun sign(message: ByteArray): ByteArray
@@ -27,7 +29,8 @@ object SignedMessages {
     const val VERSION = 1
     const val CLOCK_SKEW_MS = 60_000L
     private const val PREFIX = "pv-sig-1\n"
-    private const val CERT_PREFIX = "pv-cert-1\n"
+    private const val CERT_PREFIX = "pv-cert-2\n"
+    private const val REQUEST_PREFIX = "pv-req-1\n"
 
     val TYPES = setOf("ready", "offer", "answer", "ice", "bye", "status")
 
@@ -45,20 +48,23 @@ object SignedMessages {
         return m
     }
 
-    fun certBytes(owner: String, pub: ByteArray, issued: Long, expires: Long): ByteArray =
-        (CERT_PREFIX + owner + "\n" + Base64.encodeToString(pub, Base64.NO_WRAP) + "\n" + issued + "\n" + expires).toByteArray(Charsets.UTF_8)
+    // pv-cert-2: the identity key vouches for a session key for one request.
+    fun certBytes(owner: String, pub: ByteArray, issued: Long, expires: Long, request: String): ByteArray =
+        (CERT_PREFIX + owner + "\n" + Base64.encodeToString(pub, Base64.NO_WRAP) + "\n" + issued + "\n" + expires + "\n" + request).toByteArray(Charsets.UTF_8)
 
-    fun buildCert(identity: MessageSigner, owner: String, pub: ByteArray, issued: Long, expires: Long): JSONObject {
-        val sig = identity.sign(certBytes(owner, pub, issued, expires))
+    fun buildCert(identity: MessageSigner, owner: String, pub: ByteArray, issued: Long, expires: Long, request: String): JSONObject {
+        val sig = identity.sign(certBytes(owner, pub, issued, expires, request))
         return JSONObject().put("owner", owner).put("pub", Base64.encodeToString(pub, Base64.NO_WRAP))
-            .put("issued", issued).put("expires", expires).put("sig", Base64.encodeToString(sig, Base64.NO_WRAP))
+            .put("issued", issued).put("expires", expires).put("req", request).put("sig", Base64.encodeToString(sig, Base64.NO_WRAP))
     }
 
     // The key a certificate vouches for, when the certificate is valid for the
-    // owner under the owner's profile key at the given time; null otherwise.
-    fun certKey(cert: JSONObject, owner: String, ownerKey: ByteArray, nowMs: Long): ByteArray? {
+    // owner and this request under the owner's profile key at the given time;
+    // null otherwise.
+    fun certKey(cert: JSONObject, owner: String, ownerKey: ByteArray, nowMs: Long, request: String): ByteArray? {
         return try {
             if (cert.getString("owner") != owner) return null
+            if (cert.getString("req") != request) return null
             val pub = Base64.decode(cert.getString("pub"), Base64.DEFAULT)
             if (pub.size != NativeBridge.IDENTITY_PUBLIC_BYTES) return null
             val issued = cert.getLong("issued")
@@ -66,13 +72,27 @@ object SignedMessages {
             if (issued > nowMs + CLOCK_SKEW_MS || expires <= nowMs) return null
             val sig = Base64.decode(cert.getString("sig"), Base64.DEFAULT)
             if (sig.size != NativeBridge.IDENTITY_SIGNATURE_BYTES) return null
-            if (!IdentityKeys.verify(ownerKey, certBytes(owner, pub, issued, expires), sig)) return null
+            if (!IdentityKeys.verify(ownerKey, certBytes(owner, pub, issued, expires, request), sig)) return null
             pub
         } catch (e: JSONException) {
             null
         } catch (e: IllegalArgumentException) {
             null
         }
+    }
+
+    // pv-req-1 (docs/PHASE5C1_DESIGN.md Section 6.2): what the recipient's
+    // identity key signs when it asks to view.
+    fun requestBytes(share: String, requester: String, sid: String, ts: Long): ByteArray =
+        (REQUEST_PREFIX + share + "\n" + requester + "\n" + sid + "\n" + ts).toByteArray(Charsets.UTF_8)
+
+    fun signRequest(signer: MessageSigner, share: String, requester: String, sid: String, ts: Long): String =
+        Base64.encodeToString(signer.sign(requestBytes(share, requester, sid, ts)), Base64.NO_WRAP)
+
+    fun verifyRequest(key: ByteArray, share: String, requester: String, sid: String, ts: Long, sigBase64: String): Boolean {
+        val sig = try { Base64.decode(sigBase64, Base64.DEFAULT) } catch (e: IllegalArgumentException) { return false }
+        if (sig.size != NativeBridge.IDENTITY_SIGNATURE_BYTES) return false
+        return IdentityKeys.verify(key, requestBytes(share, requester, sid, ts), sig)
     }
 }
 
@@ -90,8 +110,9 @@ sealed class Verdict {
 
 // Checks every incoming message of one session against the peer's profile
 // key: addressee, sender, session, time window, counter, signature, and the
-// certificate when there is one. Not thread safe; the session serializes.
-class MessageVerifier(private val ownId: String, private val peerId: String, private val sid: String, private val peerKey: ByteArray?) {
+// certificate when there is one, which must name this request. Not thread
+// safe; the session serializes.
+class MessageVerifier(private val ownId: String, private val peerId: String, private val sid: String, private val peerKey: ByteArray?, private val request: String = "") {
     var lastN = 0L
         private set
     private val seenOtherSids = HashSet<String>()
@@ -125,7 +146,7 @@ class MessageVerifier(private val ownId: String, private val peerId: String, pri
         val sig = try { Base64.decode(m.optString("sig", ""), Base64.DEFAULT) } catch (e: IllegalArgumentException) { return Verdict.Rejected("bad signature") }
         if (sig.size != NativeBridge.IDENTITY_SIGNATURE_BYTES) return Verdict.Rejected("bad signature")
         val signingKey = if (m.has("cert")) {
-            SignedMessages.certKey(m.getJSONObject("cert"), peerId, key, nowMs) ?: return Verdict.Rejected("bad certificate")
+            SignedMessages.certKey(m.getJSONObject("cert"), peerId, key, nowMs, request) ?: return Verdict.Rejected("bad certificate")
         } else key
         if (!IdentityKeys.verify(signingKey, SignedMessages.bytesToSign(v, from, to, msid, n, ts, type, bodyText), sig)) {
             return Verdict.Rejected("bad signature")

@@ -22,6 +22,9 @@ class LockController(
 ) {
     // Runs inside erase after the vault files are gone (the account session).
     @Volatile var eraseHook: (() -> Unit)? = null
+    // Runs at the start of an erase, before the lock (the server-side revoke
+    // of every share, Stage 5C1 D-093). Blocking; best effort.
+    @Volatile var preEraseHook: (() -> Unit)? = null
 
     companion object {
         const val TAG = "PrivateVault"
@@ -455,6 +458,11 @@ class LockController(
     // Erase in the order of design Section 10. Returns the core status of the
     // file deletion.
     fun erase(): Int {
+        try {
+            preEraseHook?.invoke()
+        } catch (e: Exception) {
+            Log.i(TAG, "lock: pre-erase hook ${e.javaClass.simpleName}")
+        }
         prefs.edit().putBoolean(K_ERASE_PENDING, true).commit()
         if (current == LockState.UNLOCKED) lock("erase")
         synchronized(gate) {
